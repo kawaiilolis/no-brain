@@ -2040,54 +2040,6 @@ Kết quả: **PROBE RESULT: ALL PREREQUISITES PRESENT** → triển khai không
 
 ---
 
-## Ghi chú khi chuyển sang Visual Studio 2022
-
-Project này không phụ thuộc MSYS2 ở mức source/CMake:
-
-1. Cài VS2022 với workload **Desktop development with C++** (kèm CMake + Ninja).
-2. Cài **Vulkan SDK** từ LunarG (đặt biến `VULKAN_SDK`).
-3. Cài GLFW (vcpkg hoặc CMake FetchContent) — hiện `CMakeLists.txt` dùng
-   `find_package(glfw3 CONFIG REQUIRED)`.
-4. Mở thư mục project bằng **File → Open → Folder**, chọn preset/kit MSVC, build target
-   `vulkan_and_game`.
-
-Khi dùng Vulkan SDK chính thức, không cần `VK_LAYER_PATH`; layer được đăng ký qua registry.
-
-Nếu muốn cài đúng bộ VS2022 + Vulkan SDK chính thức (cần quyền admin, tải vài GB):
-
-```powershell
-winget install --id Microsoft.VisualStudio.2022.Community -e
-winget install --id KhronosGroup.VulkanSDK -e
-```
-
-Với VS2022, chọn workload **Desktop development with C++** trong Visual Studio Installer.
-
-## Lỗi thường gặp
-
-| Hiện tượng | Nguyên nhân / cách xử lý |
-|---|---|
-| `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm `%MSYS2_ROOT%\ucrt64\bin` vào PATH |
-| `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH=%MSYS2_ROOT%\ucrt64\bin` |
-| `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
-| `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
-| `SPIR-V Capability DemoteToHelperInvocation was declared...` | `discard` trong fragment shader biên dịch với `--target-env=vulkan1.3` cần feature `shaderDemoteToHelperInvocation`; `particle.frag` không dùng `discard` (xuất 0 ngoài hình tròn, additive blend) |
-| `'rayQueryEXT' : undeclared identifier` khi compile shader RT | glslang/glslc 16.7 cần `#version 460` (không phải 450) cùng `#extension GL_EXT_ray_query : enable` và `--target-env=vulkan1.3` |
-| `'gl_RayFlagsCullBackFaceEXT' : undeclared identifier` | Hằng này thuộc `GLSL_EXT_ray_tracing`; với `GL_EXT_ray_query` dùng `gl_RayFlagsCullBackFacingTrianglesEXT` |
-| `Device does not support VK_KHR_ray_query ...` | Driver/GPU không expose RT extension hoặc feature `rayQuery`/`accelerationStructure`/`bufferDeviceAddress`; kiểm tra `vulkaninfo | findstr /i "ray_query acceleration_structure"` và cập nhật driver |
-| Log có `[MLP] ... FSM-fallback ...` | Kết quả GPU không hợp lệ (NaN, tổng xác suất lệch 1, `action != argmax`), độ tự tin `conf < 0.34`, hoặc snapshot cũ (`state` đổi trong lúc chờ GPU). FSM C++ quyết định thay; xem `p=[...] conf=...` để biết lý do. Nếu lặp lại liên tục, kiểm tra layout `kMlpWeights` / `MlpEnemyIo` có khớp `mlp.comp` không |
-| Muốn chạy lại hành vi FSM thuần (bước 4–6) | `run.bat --fsm` (hoặc `.\build\vulkan_and_game.exe --fsm`): MLP không dispatch, log `[FSM]` và `MLP summary: disabled ...` |
-| Train lại MLP / đổi kiến trúc | Sửa `tools/train_enemy_mlp.py` (kiến trúc, dữ liệu, target), chạy `python tools/train_enemy_mlp.py` → copy 684 số trong `tools/enemy_mlp_weights.txt` vào `kMlpWeights` (`src/main.cpp`, đúng thứ tự W1[24][8] neuron-major, b1[24], W2[16][24], b2[16], W3[4][16], b3[4]); nếu đổi kích thước layer phải sửa thêm hằng số + offset trong `mlp.comp` và `main.cpp` |
-| `Asset not found: shaders/mlp.comp.spv` | Build lại bằng `build.bat` để CMake compile + copy `mlp.comp.spv` cạnh exe |
-| `Asset not found: shaders/particle.task.spv` / `particle.mesh.spv` | Build lại bằng `build.bat` để CMake compile + copy 2 shader mesh/task cạnh exe |
-| Validation ERROR `OpExecutionMode LocalSizeId is used but maintenance4 feature was not enabled` | glslc `--target-env=vulkan1.3` phát SPIR-V 1.6 `LocalSizeId` cho task/mesh; compile `particle.task`/`particle.mesh` bằng `--target-env=vulkan1.2` (SPIR-V 1.5, `OpExecutionMode LocalSize`) như `CMakeLists.txt` |
-| Validation ERROR `descriptor [Set 0, Binding 0/2] ... stageFlags was VERTEX\|FRAGMENT (or VERTEX\|COMPUTE)` | Thêm `VK_SHADER_STAGE_MESH_BIT_EXT` vào `stageFlags` của binding 0 (camera UBO) và binding 2 (particle SSBO) trong `createDescriptorSetLayout()` khi `useMeshParticles_` |
-| `FATAL: vkQueueSubmit failed (VkResult = -4)` (device lost) khi mới bật mesh particle | `layout(triangles, max_vertices = ..., max_primitives = ...)` là **tổng output của cả workgroup** (không phải mỗi invocation); 64 invocation × 4 đỉnh/2 tam giác cần `max_vertices = 256, max_primitives = 128` |
-| Muốn so sánh mesh shader với instanced draw cũ | `run.bat --legacy-particles` (log `Mesh shader summary: INACTIVE ...`); bỏ cờ để dùng task+mesh (mặc định) |
-| Log `Mesh shader summary: INACTIVE ... (mesh shader unsupported)` | GPU/driver không có `VK_EXT_mesh_shader` hoặc thiếu feature `taskShader`/`meshShader`; app tự fallback `particle.vert` (không giả vờ bật mesh) |
-| Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |
-
----
-
 ## Mở rộng 13 — Step 10: TLAS incremental update + Timeline semaphore + Pipeline cache + Memory allocator + --no-vsync
 
 Bước này tối ưu bottleneck TLAS build (0.495 ms → 0.006 ms), hiện đại hóa đồng bộ frame bằng timeline semaphore, thêm pipeline cache để build lần 2 nhanh hơn, gom cấp phát bộ nhớ, và thêm cờ `--no-vsync` để chạy FPS tối đa.
@@ -2202,5 +2154,53 @@ Không phá vỡ SSBO particle/entity/TLAS instance hiện có.
 - **Timeline semaphore**: `timelineSemaphore_` (1 per app, signaled mỗi frame)
 - **Pipeline cache**: `pipelineCache_`, file `pipeline.cache` cạnh exe
 - **Memory tracker**: `totalDeviceAllocated_`, `totalHostAllocated_` (log lúc exit)
+
+---
+
+## Ghi chú khi chuyển sang Visual Studio 2022
+
+Project này không phụ thuộc MSYS2 ở mức source/CMake:
+
+1. Cài VS2022 với workload **Desktop development with C++** (kèm CMake + Ninja).
+2. Cài **Vulkan SDK** từ LunarG (đặt biến `VULKAN_SDK`).
+3. Cài GLFW (vcpkg hoặc CMake FetchContent) — hiện `CMakeLists.txt` dùng
+   `find_package(glfw3 CONFIG REQUIRED)`.
+4. Mở thư mục project bằng **File → Open → Folder**, chọn preset/kit MSVC, build target
+   `vulkan_and_game`.
+
+Khi dùng Vulkan SDK chính thức, không cần `VK_LAYER_PATH`; layer được đăng ký qua registry.
+
+Nếu muốn cài đúng bộ VS2022 + Vulkan SDK chính thức (cần quyền admin, tải vài GB):
+
+```powershell
+winget install --id Microsoft.VisualStudio.2022.Community -e
+winget install --id KhronosGroup.VulkanSDK -e
+```
+
+Với VS2022, chọn workload **Desktop development with C++** trong Visual Studio Installer.
+
+## Lỗi thường gặp
+
+| Hiện tượng | Nguyên nhân / cách xử lý |
+|---|---|
+| `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm `%MSYS2_ROOT%\ucrt64\bin` vào PATH |
+| `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH=%MSYS2_ROOT%\ucrt64\bin` |
+| `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
+| `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
+| `SPIR-V Capability DemoteToHelperInvocation was declared...` | `discard` trong fragment shader biên dịch với `--target-env=vulkan1.3` cần feature `shaderDemoteToHelperInvocation`; `particle.frag` không dùng `discard` (xuất 0 ngoài hình tròn, additive blend) |
+| `'rayQueryEXT' : undeclared identifier` khi compile shader RT | glslang/glslc 16.7 cần `#version 460` (không phải 450) cùng `#extension GL_EXT_ray_query : enable` và `--target-env=vulkan1.3` |
+| `'gl_RayFlagsCullBackFaceEXT' : undeclared identifier` | Hằng này thuộc `GLSL_EXT_ray_tracing`; với `GL_EXT_ray_query` dùng `gl_RayFlagsCullBackFacingTrianglesEXT` |
+| `Device does not support VK_KHR_ray_query ...` | Driver/GPU không expose RT extension hoặc feature `rayQuery`/`accelerationStructure`/`bufferDeviceAddress`; kiểm tra `vulkaninfo | findstr /i "ray_query acceleration_structure"` và cập nhật driver |
+| Log có `[MLP] ... FSM-fallback ...` | Kết quả GPU không hợp lệ (NaN, tổng xác suất lệch 1, `action != argmax`), độ tự tin `conf < 0.34`, hoặc snapshot cũ (`state` đổi trong lúc chờ GPU). FSM C++ quyết định thay; xem `p=[...] conf=...` để biết lý do. Nếu lặp lại liên tục, kiểm tra layout `kMlpWeights` / `MlpEnemyIo` có khớp `mlp.comp` không |
+| Muốn chạy lại hành vi FSM thuần (bước 4–6) | `run.bat --fsm` (hoặc `.\build\vulkan_and_game.exe --fsm`): MLP không dispatch, log `[FSM]` và `MLP summary: disabled ...` |
+| Train lại MLP / đổi kiến trúc | Sửa `tools/train_enemy_mlp.py` (kiến trúc, dữ liệu, target), chạy `python tools/train_enemy_mlp.py` → copy 684 số trong `tools/enemy_mlp_weights.txt` vào `kMlpWeights` (`src/main.cpp`, đúng thứ tự W1[24][8] neuron-major, b1[24], W2[16][24], b2[16], W3[4][16], b3[4]); nếu đổi kích thước layer phải sửa thêm hằng số + offset trong `mlp.comp` và `main.cpp` |
+| `Asset not found: shaders/mlp.comp.spv` | Build lại bằng `build.bat` để CMake compile + copy `mlp.comp.spv` cạnh exe |
+| `Asset not found: shaders/particle.task.spv` / `particle.mesh.spv` | Build lại bằng `build.bat` để CMake compile + copy 2 shader mesh/task cạnh exe |
+| Validation ERROR `OpExecutionMode LocalSizeId is used but maintenance4 feature was not enabled` | glslc `--target-env=vulkan1.3` phát SPIR-V 1.6 `LocalSizeId` cho task/mesh; compile `particle.task`/`particle.mesh` bằng `--target-env=vulkan1.2` (SPIR-V 1.5, `OpExecutionMode LocalSize`) như `CMakeLists.txt` |
+| Validation ERROR `descriptor [Set 0, Binding 0/2] ... stageFlags was VERTEX\|FRAGMENT (or VERTEX\|COMPUTE)` | Thêm `VK_SHADER_STAGE_MESH_BIT_EXT` vào `stageFlags` của binding 0 (camera UBO) và binding 2 (particle SSBO) trong `createDescriptorSetLayout()` khi `useMeshParticles_` |
+| `FATAL: vkQueueSubmit failed (VkResult = -4)` (device lost) khi mới bật mesh particle | `layout(triangles, max_vertices = ..., max_primitives = ...)` là **tổng output của cả workgroup** (không phải mỗi invocation); 64 invocation × 4 đỉnh/2 tam giác cần `max_vertices = 256, max_primitives = 128` |
+| Muốn so sánh mesh shader với instanced draw cũ | `run.bat --legacy-particles` (log `Mesh shader summary: INACTIVE ...`); bỏ cờ để dùng task+mesh (mặc định) |
+| Log `Mesh shader summary: INACTIVE ... (mesh shader unsupported)` | GPU/driver không có `VK_EXT_mesh_shader` hoặc thiếu feature `taskShader`/`meshShader`; app tự fallback `particle.vert` (không giả vờ bật mesh) |
+| Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |
 
 ---
