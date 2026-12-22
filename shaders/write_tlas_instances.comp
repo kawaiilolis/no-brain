@@ -1,0 +1,96 @@
+#version 450
+
+// Step 9 (GPU-written TLAS instance buffer): writes the full array of
+// VkAccelerationStructureInstanceKHR (64 bytes each) into the TLAS instance
+// buffer (set 0, binding 8), which has usage
+//   ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | STORAGE_BUFFER_BIT |
+//   SHADER_DEVICE_ADDRESS_BIT
+// so vkCmdBuildAccelerationStructuresKHR consumes it directly.
+//
+// Layout of VkAccelerationStructureInstanceKHR (verified probe layout, 64 B):
+//   [0..47]   transform: row-major 3x4 (row0, row1, row2 as vec4)
+//   [48]      instanceCustomIndex:24 | mask:8 << 24
+//   [52]      instanceShaderBindingTableRecordOffset:24 | flags:8 << 24
+//   [56]      uint64 accelerationStructureReference (lo, hi)
+//
+// Entities [0..gameplayCount) come from the small CPU-uploaded gameplay SSBO
+// (binding 7, 6 entities: player + 4 enemies + object); entities
+// [gameplayCount..totalCount) come from the decorative entity SSBO (binding 4,
+// 4096 entities written by entity_update.comp). Total = 4102 instances.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const float kRtBoxThickness = 0.12;  // must match kRtBoxThickness in main.cpp
+const uint kInstanceFlags = 4u;      // VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR
+const uint kInstanceMask = 0xFFu;
+
+struct EntityGPU {
+    vec2 pos;
+    vec2 vel;
+    float rot;
+    float rotSpeed;
+    float scale;
+    uint textureIndex;
+    uint flags;
+    uint pad[7];
+};
+
+layout(std430, set = 0, binding = 4) readonly buffer EntityBuffer {
+    EntityGPU entities[];
+} entityBuffer;
+
+layout(std430, set = 0, binding = 7) readonly buffer GameplayEntityBuffer {
+    EntityGPU gameplayEntities[];
+} gameplayBuffer;
+
+struct AsInstance {
+    vec4 row0;             // transform row 0 (m00, m01, m02, tx)
+    vec4 row1;             // transform row 1 (m10, m11, m12, ty)
+    vec4 row2;             // transform row 2 (0, 0, kRtBoxThickness, 0)
+    uint customIndexMask;  // customIndex | (mask << 24)
+    uint sbtOffsetFlags;   // sbtOffset (0) | (flags << 24)
+    uint referenceLo;      // BLAS device address, low 32 bits
+    uint referenceHi;      // BLAS device address, high 32 bits
+};
+
+layout(std430, set = 0, binding = 8) writeonly buffer TlasInstanceBuffer {
+    AsInstance instances[];
+} tlasInstances;
+
+layout(push_constant) uniform TlasWritePush {
+    uint blasAddressLo;
+    uint blasAddressHi;
+    uint gameplayCount;
+    uint totalCount;
+} pc;
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.totalCount) {
+        return;
+    }
+
+    EntityGPU e;
+    if (index < pc.gameplayCount) {
+        e = gameplayBuffer.gameplayEntities[index];
+    } else {
+        e = entityBuffer.entities[index - pc.gameplayCount];
+    }
+
+    // Model matrix = T(pos) * Rz(rot) * S(scale), column-major -> row-major 3x4.
+    // Same transform as entityModelMatrix() in main.cpp, with the Z row replaced
+    // by the constant slab thickness (thin box around z = 0).
+    const float c = cos(e.rot);
+    const float s = sin(e.rot);
+    const float sc = e.scale;
+
+    AsInstance inst;
+    inst.row0 = vec4(c * sc, -s * sc, 0.0, e.pos.x);
+    inst.row1 = vec4(s * sc, c * sc, 0.0, e.pos.y);
+    inst.row2 = vec4(0.0, 0.0, kRtBoxThickness, 0.0);
+    inst.customIndexMask = (index & 0x00FFFFFFu) | (kInstanceMask << 24);
+    inst.sbtOffsetFlags = (kInstanceFlags << 24);
+    inst.referenceLo = pc.blasAddressLo;
+    inst.referenceHi = pc.blasAddressHi;
+
+    tlasInstances.instances[index] = inst;
+}

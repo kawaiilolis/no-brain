@@ -1,0 +1,64 @@
+#version 450
+
+// Step 9 (GPU-driven entities): simulation for the 4096 decorative entities.
+// One invocation updates one EntityGPU in the SSBO (set 0, binding 4):
+//   pos += vel * dt, rot += rotSpeed * dt, bounce off the screen bounds using
+//   the same half-diagonal safety radius as keepInsideView() for rotating sprites.
+// No CPU transform, no FSM/MLP: the buffer keeps its state from frame to frame.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct EntityGPU {
+    vec2 pos;           // offset 0
+    vec2 vel;           // offset 8
+    float rot;          // offset 16
+    float rotSpeed;     // offset 20
+    float scale;        // offset 24
+    uint textureIndex;  // offset 28
+    uint flags;         // offset 32 (bit 0 = random hue tint)
+    uint pad[7];        // offset 36 -> total 64 bytes
+};
+
+layout(std430, set = 0, binding = 4) buffer EntityBuffer {
+    EntityGPU entities[];
+} entityBuffer;
+
+layout(push_constant) uniform EntityUpdatePush {
+    vec4 params;  // x = dt (seconds), y = time, z = view half width, w = view half height
+} pc;
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= uint(entityBuffer.entities.length())) {
+        return;
+    }
+
+    EntityGPU e = entityBuffer.entities[index];
+    const float dt = clamp(pc.params.x, 0.0, 0.1);
+    const uint flags = e.flags;
+
+    e.pos += e.vel * dt;
+    e.rot = mod(e.rot + e.rotSpeed * dt, 6.28318530718);
+
+    // Safe radius: half diagonal of the rotating quad (same kSqrt2 rule as
+    // keepInsideView(..., rotating = true, bounce = true) in game.cpp).
+    const float radius = 0.5 * e.scale * 1.41421356237;
+    const float limitX = max(pc.params.z - radius, 0.0);
+    const float limitY = max(pc.params.w - radius, 0.0);
+    if (e.pos.x < -limitX) {
+        e.pos.x = -limitX;
+        e.vel.x = abs(e.vel.x);
+    } else if (e.pos.x > limitX) {
+        e.pos.x = limitX;
+        e.vel.x = -abs(e.vel.x);
+    }
+    if (e.pos.y < -limitY) {
+        e.pos.y = -limitY;
+        e.vel.y = abs(e.vel.y);
+    } else if (e.pos.y > limitY) {
+        e.pos.y = limitY;
+        e.vel.y = -abs(e.vel.y);
+    }
+
+    e.flags = flags;
+    entityBuffer.entities[index] = e;
+}

@@ -1,0 +1,131 @@
+#version 450
+
+// Step 9 (GPU-driven entities): mesh shader for the 4096 decorative entities.
+// One mesh workgroup = 64 invocations; invocation i reads the i-th entity of
+// its visible-list slice (baseIndex + i), fetches the EntityGPU from the SSBO
+// (set 0 binding 4) and emits one rotated, tinted quad = 4 vertices + 2
+// triangles. Per-entity texture index and tint travel to entity.frag as
+// per-vertex outputs (no per-draw push constants needed).
+// max_vertices / max_primitives are the TOTAL workgroup budget:
+// 64 * 4 = 256 vertices, 64 * 2 = 128 triangles (RX 7600 limits: 256 / 256).
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 256, max_primitives = 128) out;
+
+struct EntityGPU {
+    vec2 pos;
+    vec2 vel;
+    float rot;
+    float rotSpeed;
+    float scale;
+    uint textureIndex;
+    uint flags;
+    uint pad[7];
+};
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 light;  // xy = orbiting light, z = intensity, w = time
+} camera;
+
+layout(std430, set = 0, binding = 4) readonly buffer EntityBuffer {
+    EntityGPU entities[];
+} entityBuffer;
+
+layout(std430, set = 0, binding = 5) readonly buffer VisibleEntityBuffer {
+    uint visibleIndices[];
+} visibleBuffer;
+
+struct BatchPayload {
+    uint baseIndex;
+    uint validCount;
+};
+
+taskPayloadSharedEXT BatchPayload payload;
+
+// Outputs consumed by entity.frag.
+layout(location = 0) out vec4 fragTint[];
+layout(location = 1) out vec2 fragTexCoord[];
+layout(location = 2) out vec2 fragLocalPos[];
+layout(location = 3) out vec2 fragWorldPos[];
+layout(location = 4) flat out uint fragTextureIndex[];
+layout(location = 5) flat out float fragRot[];
+
+// PCG hash -> hue in [0, 1) from the entity index (flags bit 0 = tinted).
+float hash11(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    state = (word >> 22u) ^ word;
+    return float(state & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+vec3 hsv2rgb(vec3 c) {
+    const vec3 p = abs(fract(c.xxx + vec3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return c.z * mix(vec3(1.0), clamp(p - 1.0, 0.0, 1.0), c.y);
+}
+
+void main() {
+    const uint base = payload.baseIndex;
+    const uint valid = payload.validCount;
+
+    // Uniform across the workgroup: depends only on the task payload.
+    SetMeshOutputsEXT(valid * 4u, valid * 2u);
+
+    const uint local = gl_LocalInvocationID.x;
+    if (local >= valid) {
+        return;
+    }
+
+    const uint entityIndex = visibleBuffer.visibleIndices[base + local];
+    const EntityGPU e = entityBuffer.entities[entityIndex];
+
+    // flags bit 0: random hue tint (white = keep the texture colours, matching
+    // the gameplay sprites' "tint is white -> untinted" rule in sprite.frag).
+    vec3 tint = vec3(1.0);
+    if ((e.flags & 1u) != 0u) {
+        tint = hsv2rgb(vec3(hash11(entityIndex), 0.72, 1.0));
+    }
+    const uint texIndex = e.textureIndex & 3u;  // 4 bound bindless textures
+
+    const float c = cos(e.rot);
+    const float s = sin(e.rot);
+
+    // This invocation owns vertices [v, v+4) and triangles [local*2, local*2+2).
+    const uint v = local * 4u;
+    const uint pr = local * 2u;
+
+    // Corners in sprite-local order: top-left, top-right, bottom-right, bottom-left
+    // (same as the shared quad vertex/index buffers used by sprite.vert).
+    const vec2 corners[4] = vec2[4](
+        vec2(-0.5, 0.5),
+        vec2(0.5, 0.5),
+        vec2(0.5, -0.5),
+        vec2(-0.5, -0.5));
+    const vec2 uvs[4] = vec2[4](
+        vec2(0.0, 0.0),
+        vec2(1.0, 0.0),
+        vec2(1.0, 1.0),
+        vec2(0.0, 1.0));
+
+    for (uint i = 0u; i < 4u; ++i) {
+        const vec2 corner = corners[i];
+        const vec2 localScaled = corner * e.scale;
+        // Rz(rot) * localScaled
+        const vec2 rotated = vec2(c * localScaled.x - s * localScaled.y,
+                                  s * localScaled.x + c * localScaled.y);
+        const vec2 world = e.pos + rotated;
+
+        gl_MeshVerticesEXT[v + i].gl_Position = camera.viewProj * vec4(world, 0.0, 1.0);
+        fragTint[v + i] = vec4(tint, 1.0);
+        fragTexCoord[v + i] = uvs[i];
+        fragLocalPos[v + i] = corner;
+        fragWorldPos[v + i] = world;
+        fragTextureIndex[v + i] = texIndex;
+        fragRot[v + i] = e.rot;
+    }
+
+    // Two triangles covering the quad; culling is disabled in the pipeline.
+    gl_PrimitiveTriangleIndicesEXT[pr + 0u] = uvec3(v + 0u, v + 1u, v + 2u);
+    gl_PrimitiveTriangleIndicesEXT[pr + 1u] = uvec3(v + 0u, v + 2u, v + 3u);
+}

@@ -1,0 +1,53 @@
+#version 450
+
+// Step 9 (GPU-driven entities): task shader for the 4096 decorative entities.
+// vkCmdDrawMeshTasksIndirectEXT launches ceil(visibleCount / 64) task
+// workgroups (args written by entity_cull.comp); gl_WorkGroupID.x is the batch
+// index and one batch covers 64 consecutive entries of the visible list.
+// The task shader re-checks the batch defensively: if the batch would be empty
+// it emits EmitMeshTasksEXT(0, 0, 0), otherwise EmitMeshTasksEXT(1, 1, 1) and
+// passes the visible-list slice (base index + valid entity count) to the mesh
+// shader through the task payload.
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+struct EntityDrawArgs {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint visibleCount;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    uint pad3;
+};
+
+layout(std430, set = 0, binding = 6) readonly buffer EntityIndirectBuffer {
+    EntityDrawArgs args;
+} indirectBuffer;
+
+struct BatchPayload {
+    uint baseIndex;   // first visible-list entry handled by this batch
+    uint validCount;  // number of valid entities in this batch (0..64)
+};
+
+taskPayloadSharedEXT BatchPayload payload;
+
+void main() {
+    const uint batch = gl_WorkGroupID.x;
+    const uint base = batch * 64u;
+    const uint visible = indirectBuffer.args.visibleCount;
+
+    if (base >= visible) {
+        // Defensive empty-batch cull: do not launch a mesh workgroup at all.
+        payload.baseIndex = base;
+        payload.validCount = 0u;
+        EmitMeshTasksEXT(0u, 0u, 0u);
+        return;
+    }
+
+    payload.baseIndex = base;
+    payload.validCount = min(64u, visible - base);
+    EmitMeshTasksEXT(1u, 1u, 1u);
+}

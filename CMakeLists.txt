@@ -43,6 +43,12 @@ set(PARTICLE_COMP_SPV "${SHADER_BIN_DIR}/particle.comp.spv")
 set(BACKGROUND_VERT_SPV "${SHADER_BIN_DIR}/background.vert.spv")
 set(BACKGROUND_FRAG_SPV "${SHADER_BIN_DIR}/background.frag.spv")
 set(MLP_COMP_SPV "${SHADER_BIN_DIR}/mlp.comp.spv")
+set(ENTITY_UPDATE_COMP_SPV "${SHADER_BIN_DIR}/entity_update.comp.spv")
+set(ENTITY_CULL_COMP_SPV "${SHADER_BIN_DIR}/entity_cull.comp.spv")
+set(WRITE_TLAS_COMP_SPV "${SHADER_BIN_DIR}/write_tlas_instances.comp.spv")
+set(ENTITY_TASK_SPV "${SHADER_BIN_DIR}/entity.task.spv")
+set(ENTITY_MESH_SPV "${SHADER_BIN_DIR}/entity.mesh.spv")
+set(ENTITY_FRAG_SPV "${SHADER_BIN_DIR}/entity.frag.spv")
 
 add_custom_command(
     OUTPUT "${VERT_SPV}"
@@ -127,11 +133,65 @@ add_custom_command(
     COMMENT "Compiling mlp.comp"
     VERBATIM
 )
+add_custom_command(
+    OUTPUT "${ENTITY_UPDATE_COMP_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=comp --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/entity_update.comp" -o "${ENTITY_UPDATE_COMP_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/entity_update.comp"
+    COMMENT "Compiling entity_update.comp"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${ENTITY_CULL_COMP_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=comp --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/entity_cull.comp" -o "${ENTITY_CULL_COMP_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/entity_cull.comp"
+    COMMENT "Compiling entity_cull.comp"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${WRITE_TLAS_COMP_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=comp --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/write_tlas_instances.comp" -o "${WRITE_TLAS_COMP_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/write_tlas_instances.comp"
+    COMMENT "Compiling write_tlas_instances.comp"
+    VERBATIM
+)
+# Task/mesh shaders target Vulkan 1.2 (SPIR-V 1.5): same LocalSize reason as
+# particle.task / particle.mesh above.
+add_custom_command(
+    OUTPUT "${ENTITY_TASK_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=task --target-env=vulkan1.2
+            "${SHADER_SRC_DIR}/entity.task" -o "${ENTITY_TASK_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/entity.task"
+    COMMENT "Compiling entity.task"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${ENTITY_MESH_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=mesh --target-env=vulkan1.2
+            "${SHADER_SRC_DIR}/entity.mesh" -o "${ENTITY_MESH_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/entity.mesh"
+    COMMENT "Compiling entity.mesh"
+    VERBATIM
+)
+# entity.frag uses discard: target Vulkan 1.2 (SPIR-V 1.5) so it does not require
+# VkPhysicalDeviceVulkan13Features::shaderDemoteToHelperInvocation (same as particle.frag).
+add_custom_command(
+    OUTPUT "${ENTITY_FRAG_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=frag --target-env=vulkan1.2
+            "${SHADER_SRC_DIR}/entity.frag" -o "${ENTITY_FRAG_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/entity.frag"
+    COMMENT "Compiling entity.frag"
+    VERBATIM
+)
 add_custom_target(shaders ALL DEPENDS
     "${VERT_SPV}" "${FRAG_SPV}"
     "${PARTICLE_VERT_SPV}" "${PARTICLE_TASK_SPV}" "${PARTICLE_MESH_SPV}"
     "${PARTICLE_FRAG_SPV}" "${PARTICLE_COMP_SPV}"
-    "${BACKGROUND_VERT_SPV}" "${BACKGROUND_FRAG_SPV}" "${MLP_COMP_SPV}")
+    "${BACKGROUND_VERT_SPV}" "${BACKGROUND_FRAG_SPV}" "${MLP_COMP_SPV}"
+    "${ENTITY_UPDATE_COMP_SPV}" "${ENTITY_CULL_COMP_SPV}" "${WRITE_TLAS_COMP_SPV}"
+    "${ENTITY_TASK_SPV}" "${ENTITY_MESH_SPV}" "${ENTITY_FRAG_SPV}")
 
 # --- Executable -------------------------------------------------------------
 add_executable(vulkan_and_game

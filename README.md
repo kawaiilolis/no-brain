@@ -29,7 +29,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + test phím/MLP + visual test 3000 frame, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
@@ -61,7 +61,13 @@ vulkan_and_game/
 │   ├── particle.task       # task shader (VK_EXT_mesh_shader): 1 task workgroup, EmitMeshTasksEXT(256,1,1), task payload = particleCount
 │   ├── particle.mesh       # mesh shader: 64 invocation/workgroup, mỗi invocation 1 particle từ SSBO → 4 đỉnh + 2 tam giác (max_vertices=256, max_primitives=128)
 │   ├── particle.frag       # đĩa sáng mềm thủ tục (không cần texture), additive blend
-│   └── mlp.comp            # compute: MLP 8 → 24 → 16 → 4 (ReLU + softmax), 1 invocation/enemy, đọc weights SSBO + IO SSBO, ~10 Hz
+│   ├── mlp.comp            # compute: MLP 8 → 24 → 16 → 4 (ReLU + softmax), 1 invocation/enemy, đọc weights SSBO + IO SSBO, ~10 Hz
+│   ├── entity_update.comp  # Step 9: simulate 4096 decorative entity (pos/vel/rot/rotSpeed/scale/textureIndex/flags)
+│   ├── entity_cull.comp    # Step 9: cull visible + write indirect args {ceil(visible/64),1,1}
+│   ├── write_tlas_instances.comp # Step 9: write 4102 VkAccelerationStructureInstanceKHR into TLAS instance buffer
+│   ├── entity.task         # Step 9: 1 task workgroup/batch (64 entity), defensive EmitMeshTasksEXT(0/1)
+│   ├── entity.mesh         # Step 9: 64 invocation/workgroup, 1 entity → 4 đỉnh + 2 tam giác, bindless texture + hue tint
+│   └── entity.frag         # Step 9: clone sprite.frag (bindless + tint + 1 ray query/pixel)
 ├── textures/
 │   ├── player.png          # badge "V VULKAN" 512×512 RGBA — player (bindless slot 0)
 │   ├── enemy_idle.png      # badge "GUARD" vuông bo góc, xám trung tính — enemy Idle/Patrol (slot 1)
@@ -359,6 +365,13 @@ glslc -fshader-stage=comp --target-env=vulkan1.3 mlp.comp -o mlp.comp.spv
 # Mở rộng 11 (VK_EXT_mesh_shader — particle task + mesh):
 glslc -fshader-stage=task --target-env=vulkan1.2 particle.task -o particle.task.spv
 glslc -fshader-stage=mesh --target-env=vulkan1.2 particle.mesh -o particle.mesh.spv
+# Mở rộng 12 (Step 9 — GPU-driven entities + GPU-written TLAS):
+glslc -fshader-stage=comp --target-env=vulkan1.3 entity_update.comp -o entity_update.comp.spv
+glslc -fshader-stage=comp --target-env=vulkan1.3 entity_cull.comp -o entity_cull.comp.spv
+glslc -fshader-stage=comp --target-env=vulkan1.3 write_tlas_instances.comp -o write_tlas_instances.comp.spv
+glslc -fshader-stage=task --target-env=vulkan1.2 entity.task -o entity.task.spv
+glslc -fshader-stage=mesh --target-env=vulkan1.2 entity.mesh -o entity.mesh.spv
+glslc -fshader-stage=frag --target-env=vulkan1.2 entity.frag -o entity.frag.spv
 ```
 
 (Task/mesh compile bằng `--target-env=vulkan1.2` để glslc phát SPIR-V 1.5 với
@@ -381,9 +394,11 @@ Mở rộng 11.)
   12 byte padding).
 
 Ngoài ra còn các pipeline khác: `backgroundPipeline_` (graphics, sàn ray-traced — Mở rộng 9),
+`entityPipeline_` (graphics, task + mesh + fragment cho 4096 decorative entity — Mở rộng 12),
 `particlePipeline_` (graphics, vẽ particle: task + mesh + fragment từ Mở rộng 11, hoặc
-vertex + fragment legacy) + `computePipeline_` (compute, mô phỏng particle — Mở rộng 8) và
-`mlpPipeline_` (compute, MLP quyết định enemy — Mở rộng 10).
+vertex + fragment legacy) + `computePipeline_` (compute, mô phỏng particle — Mở rộng 8),
+`entityUpdatePipeline_` / `entityCullPipeline_` / `writeTlasPipeline_` (compute, Step 9 GPU-driven
+entities + GPU-written TLAS) và `mlpPipeline_` (compute, MLP quyết định enemy — Mở rộng 10).
 
 ## Bước 9 — Command buffer + vòng lặp
 
@@ -391,26 +406,43 @@ vertex + fragment legacy) + `computePipeline_` (compute, mô phỏng particle �
 (2 worker thread — Mở rộng 11):
 
 ```
-worker 0 (secondary[0]): viewport + scissor -> background RT (3 đỉnh) -> 3 sprite entities[0..2]
+worker 0 (secondary[0]): viewport + scissor -> background RT (3 đỉnh) -> 4096 decorative entity
+     (vkCmdDrawMeshTasksIndirectEXT 1 call) -> 3 sprite entities[0..2]
 worker 1 (secondary[1]): viewport + scissor -> 3 sprite entities[3..5] -> particle task+mesh draw
 primary (main thread, song song với 2 worker):
-    barrier WAR (MESH_SHADER_EXT -> COMPUTE) cho particle SSBO [legacy: VERTEX -> COMPUTE]
-    bind compute pipeline + descriptor set của frame + push constant compute (96 byte)
-    vkCmdDispatch(64, 1, 1)            -- particle.comp cập nhật 16384 particle trong SSBO
-    barrier RAW (COMPUTE -> MESH_SHADER_EXT) cho particle SSBO [legacy: COMPUTE -> VERTEX]
-    (Mở rộng 9) updateTlasInstances + build TLAS + barrier
+    barrier WAR (all consumers → COMPUTE) cho entity SSBO/args/visible
+    vkCmdFillBuffer(argsBuffer, 0)       -- clear indirect args mỗi frame
+    barrier TRANSFER_WRITE → COMPUTE_READ
+    bind particle compute + descriptor + push (96 B) → vkCmdDispatch(64,1,1)      -- particle.comp
+    timestamp particle_compute start/end
+    barrier COMPUTE_WRITE → MESH_SHADER_READ (particle SSBO)
+    bind entity_update + descriptor + push (16 B) → vkCmdDispatch(64,1,1)         -- 4096 entity sim
+    timestamp entity_update start/end
+    barrier COMPUTE_WRITE → COMPUTE_READ (entity SSBO)
+    bind entity_cull + descriptor + push (16 B) → vkCmdDispatch(1,1,1)            -- cull + args
+    timestamp entity_cull start/end
+    barrier COMPUTE_WRITE → TASK/MESH/DRAW_INDIRECT/TRANSFER_READ
+    vkCmdCopyBuffer(args → staging)      -- visibleCount readback
+    bind write_tlas_instances + descriptor + push (16 B) → vkCmdDispatch(65,1,1)  -- 4102 instance
+    timestamp write_tlas_instances start/end
+    barrier COMPUTE_WRITE → AS_BUILD_READ
+    build TLAS (4102 instance, GPU-written instance buffer)
+    timestamp tlas_build start/end
+    barrier AS_BUILD_WRITE → FRAGMENT_READ
     wait 2 worker thread ghi xong secondary
     begin render pass (clear màu nền 0.03, 0.03, 0.05, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)
     vkCmdExecuteCommands(secondary[0], secondary[1])
     end render pass
-    -- thứ tự vẽ giữ nguyên: background -> entities[0..5] -> particles (additive)
+    -- thứ tự vẽ: background -> 4096 decorative entity -> 6 gameplay entity -> particles (additive)
 ```
 
-Trong mỗi secondary: bind pipeline sprite, bind vertex/index buffer + descriptor set của
-frame (UBO camera + mảng bindless textures[8] + particle SSBO), với từng entity
-`vkCmdPushConstants(model + tint + textureIndex, 96 byte, VERTEX|FRAGMENT)` rồi
-`vkCmdDrawIndexed(6 index)`; cuối secondary[1] bind `particlePipeline_` + descriptor set,
-push task constant (8 byte) rồi `vkCmdDrawMeshTasksEXT(1, 1, 1)` (legacy: `vkCmdDraw(4, 16384)`).
+Trong secondary[0]: bind `backgroundPipeline_` + draw 3 đỉnh sàn RT → bind `entityPipeline_` +
+descriptor set → **`vkCmdDrawMeshTasksIndirectEXT(entityArgsBuffer, 0, 1, 12)`** (4096 decorative
+entity, 1 call) → bind `graphicsPipeline_` + vertex/index/descriptor + push 96 byte cho
+`entities_[0..2]`. Secondary[1] như cũ: push 96 byte cho `entities_[3..5]` + particle task/mesh
+draw. Task/mesh decorative entity dùng **không vertex buffer, không push constant**, per-entity
+data qua SSBO + task payload (bindless texture `textureIndex`, tint hue ngẫu nhiên `flags`, 1 ray
+query/pixel trong `entity.frag` traverse TLAS 4102 instance).
 
 `render()` mỗi frame:
 
@@ -1923,6 +1955,86 @@ void main() {
 - Trên GPU không có `VK_EXT_mesh_shader` (hoặc thiếu `taskShader`/`meshShader`), app không
   ném lỗi mà tự fallback legacy và log `Mesh shader summary: INACTIVE ...` — đúng tinh thần
   "không giả vờ hỗ trợ".
+
+---
+
+## Mở rộng 12 — Hướng B (GPU-driven entities + GPU-written TLAS instances)
+
+Bước này đưa toàn bộ **4096 decorative entity** lên GPU (simulate + cull + draw) và làm cho
+**TLAS instance buffer được viết hoàn toàn bởi GPU** (`write_tlas_instances.comp`), thay cho
+cách cũ CPU map + ghi 6 instance mỗi frame. Ray query trong `sprite.frag` / `entity.frag` /
+`background.frag` vẫn traverse cùng 1 TLAS 4102 instance (6 gameplay + 4096 decorative), đổ bóng
+ray-traced cho cả 2 nhóm.
+
+### Probe Step 9 (bắt buộc trước khi sửa code)
+
+Chạy chương trình probe độc lập (`vk_probe_step9.cpp`,
+compile `g++ -std=c++20 -lvulkan-1`) trên RX 7600 (validation bật) xác nhận:
+
+- **Extension** cần thiết hiện diện:
+  - `VK_KHR_acceleration_structure` (spec 13)
+  - `VK_KHR_ray_query` (spec 1)
+  - `VK_KHR_deferred_host_operations` (spec 4)
+  - `VK_KHR_buffer_device_address` (spec 1)
+  - `VK_EXT_mesh_shader` (spec 1)
+- **Feature** enabled: `accelerationStructure = 1`, `rayQuery = 1`, `bufferDeviceAddress = 1`,
+  `taskShader = 1`, `meshShader = 1`.
+- **Queue family 0**: `timestampValidBits = 64`, `timestampPeriod = 10.0 ns/tick`,
+  `timestampComputeAndGraphics = 1` (graphics + compute dùng chung pool timestamp).
+- `vkCmdDrawMeshTasksEXT`, `vkCmdDrawMeshTasksIndirectEXT`, `vkCmdDrawMeshTasksIndirectCountEXT`,
+  `vkGetBufferDeviceAddress` đều load được qua `vkGetDeviceProcAddr`.
+- Tạo buffer `STORAGE_BUFFER | TRANSFER_DST | INDIRECT` (32 byte) DEVICE_LOCAL thành công.
+- Tạo buffer `ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY | STORAGE_BUFFER | SHADER_DEVICE_ADDRESS`
+  (4102 × 64 byte = 262 KiB) DEVICE_LOCAL, bind + lấy device address **OK** (`0x202500000`).
+- `vkCmdWriteTimestamp` tại stage `VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT` và
+  `VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR` (cùng compute) đọc lại **non-zero**,
+  validation **0 error / 0 warning** (12 tick delta = 120 ns).
+- Layout `VkAccelerationStructureInstanceKHR` xác nhận **64 byte**, đúng thứ tự byte:
+  12 `float` transform row-major [0..47], `customIndex` 24-bit | `mask` 8-bit ở [48],
+  `sbtOffset` 24-bit | `flags` 8-bit ở [52], `accelerationStructureReference` `uint64` little-endian
+  ở [56..63] (truyền bằng push constant `blasAddressLo / blasAddressHi`).
+
+Kết quả: **PROBE RESULT: ALL PREREQUISITES PRESENT** → triển khai không bị chặn.
+
+### 4096 decorative entity GPU-driven (không FSM/MLP, không CPU transform)
+
+| Giai đoạn | Shader / Pipeline | Mô tả |
+|---|---|---|
+| **Simulate** | `entity_update.comp` | 64 invocation × 64 workgroup = 4096 entity. `pos += vel*dt`, `rot += rotSpeed*dt`, bounce biên màn hình (safe radius `0.5*scale*sqrt(2)` giống `keepInsideView(..., rotating=true)`). SSBO 4096 × 64 byte (`EntityGPU { pos, vel, rot, rotSpeed, scale, textureIndex, flags }`), `HOST_VISIBLE | DEVICE_LOCAL` (ReBAR) fallback như particle SSBO. Push constant 16 byte (`dt`, `time`, `halfW`, `halfH`). |
+| **Cull + indirect args** | `entity_cull.comp` | 1 workgroup × 256 invocation, loop toàn bộ 4096 entity, test bounding circle `r = 0.5*scale*1.414` vs `halfW/halfH`, append index visible vào `visibleIndices[]` (SSBO binding 5) bằng shared atomic, ghi `VkDrawMeshTasksIndirectCommandEXT { ceil(visible/64), 1, 1 }` vào offset 0 của args buffer (binding 6, DEVICE_LOCAL, `STORAGE | TRANSFER_DST | TRANSFER_SRC | INDIRECT`). `vkCmdFillBuffer` clear args mỗi frame trước compute. Readback 32 byte vào staging buffer host-coherent để log `visibleCount`. |
+| **Draw** | `entity.task` + `entity.mesh` + `entity.frag` | `vkCmdDrawMeshTasksIndirectEXT(argsBuffer, 0, 1, sizeof(VkDrawMeshTasksIndirectCommandEXT))` trong secondary[0] (sau background, trước 6 gameplay sprite). **Task**: 1 invocation/workgroup, đọc `args[0..11]`, batch = 64 entity, defensive empty emit `EmitMeshTasksEXT(0,0,0)` hoặc `EmitMeshTasksEXT(1,1,1)`. **Mesh**: 64 invocation, mỗi invocation đọc 1 entity qua visible list, `SetMeshOutputsEXT(256, 128)` (4 đỉnh + 2 tam giác × 64), bindless texture `textureIndex`, tint hue ngẫu nhiên (flags bit 0). **Frag**: clone `sprite.frag` (sample bindless, tint, **1 ray query/pixel** tới đèn elip, shadow ray traverse TLAS 4102 instance). |
+
+### GPU-written TLAS instance buffer (4102 instance = 6 gameplay + 4096 decorative)
+
+| Giai đoạn | Shader / Pipeline | Mô tả |
+|---|---|---|
+| **Upload gameplay** | CPU → SSBO | 6 gameplay entity (player + 4 enemy MLP/FSM + object) vẫn simulate trên CPU, mỗi frame upload vào `gameplayEntityBuffers_[frameIndex]` (binding 7, 6 × 64 byte, `HOST_VISIBLE | DEVICE_LOCAL` fallback). |
+| **Write instances** | `write_tlas_instances.comp` | 65 workgroup × 64 = 4102 invocation. Đọc SSBO decorative (binding 4) + SSBO gameplay (binding 7), ghi **4102 `VkAccelerationStructureInstanceKHR`** (64 byte) vào TLAS instance buffer slot `frameIndex` (binding 8, DEVICE_LOCAL, usage `AS_BUILD_INPUT_READ_ONLY | STORAGE_BUFFER | SHADER_DEVICE_ADDRESS`). Transform row-major 3×4: `Rz(rot) * S(scale)` + dịch `pos`, row 2 = `{0, 0, 0.12, 0}` (kRtBoxThickness), `customIndex = instanceId`, `mask = 0xFF`, `flags = FORCE_OPAQUE`, `accelerationStructureReference = blasAddress`. Push constant 16 byte (`blasAddressLo/Hi`, `gameplayCount=6`, `totalCount=4102`). |
+| **Build TLAS** | `vkCmdBuildAccelerationStructuresKHR` | Mỗi frame, TLAS rebuild từ instance buffer GPU-ghi (4102 primitive). Barrier: `COMPUTE_SHADER_WRITE → ACCELERATION_STRUCTURE_BUILD_READ` sau `write_tlas_instances`, `ACCELERATION_STRUCTURE_BUILD_WRITE → FRAGMENT_READ` sau build. Log `TLAS=4102 instances (6 gameplay + 4096 decorative)`. |
+| **Ray query** | `sprite.frag` / `entity.frag` / `background.frag` | Cùng code ray query 1 tia/pixel, traverse **cả 4102 instance** (bóng đổ từ 6 gameplay + 4096 decorative). |
+
+### Pipeline / resource mới
+
+- **Graphics pipeline** `entityPipeline_` (`entity.task` + `entity.mesh` + `entity.frag`), layout dùng shared `descriptorSetLayout_` (binding 0 UBO, 1 bindless, 3 TLAS, 4 entity SSBO, 5 visible list, 6 args, 7 gameplay SSBO, 8 TLAS instances), push constant **không có** (per-entity data qua SSBO + task payload).
+- **3 compute pipeline** share 1 layout (`entityComputePipelineLayout_`: `descriptorSetLayout_` + push constant 16 byte): `entityUpdatePipeline_` (`entity_update.comp`), `entityCullPipeline_` (`entity_cull.comp`), `writeTlasPipeline_` (`write_tlas_instances.comp`).
+- **Buffer**: entity SSBO (256 KiB), visible list (16 KiB), indirect args (32 B, DEVICE_LOCAL, `INDIRECT`), per-slot gameplay SSBO (384 B), per-slot staging args readback (32 B), TLAS instance buffer (256 KiB × 2 slot, DEVICE_LOCAL, AS build input + storage + device address).
+
+### Timestamp / log
+
+- **5 stage × 2 timestamp / frame-slot** (particle_compute, entity_update, entity_cull, write_tlas, tlas_build) + 2 MLP = `kTimestampQueryCount = kMaxFramesInFlight × 10 + 2`.
+- Log mỗi 30 frame: `[Step 9] frame N: particle_compute=X ms, entity_update=X ms, entity_cull=X ms, write_tlas_instances=X ms, tlas_build=X ms (GPU) | visible=4096/4096 post=4096 postGX=64, TLAS=4102 instances (6 gameplay + 4096 decorative), FPS=XXX`.
+- Summary cuối: trung bình/min/max mỗi stage + FPS.
+
+### Kiểm chứng
+
+| Test | Kết quả |
+|---|---|
+| `build.bat` | 0 warning, 0 error |
+| `run.bat --frames 240` | **exit 0**, **0 validation WARNING/ERROR**, FPS **119.8** (particle 0.003 ms, entity_update 0.001 ms, entity_cull 0.008 ms, write_tlas 0.002 ms, tlas_build 0.494 ms), visible 4096/4096, TLAS 4102 instances |
+| `run.bat --frames 120 --fsm` | exit 0, 0 validation, **119.3 FPS**, MLP disabled, entity GPU-driven + TLAS GPU-written vẫn chạy |
+| `run.bat --frames 120 --legacy-particles` | exit 0, 0 validation, **119.5 FPS**, particle legacy instanced draw, entity GPU-driven + TLAS GPU-written chạy |
+| Resize (1000×660 → 984×621) | `Swapchain recreated` 2 lần, **0 validation**, FPS 113–118, viewport/scissor đúng |
+| Visual 3000 frame | **0 validation**, particle avg 0.004 ms, tlas_build avg 0.49 ms, 119.6 FPS; 4096 decorative sprite nhìn thấy di chuyển + xoay + đổ bóng RT, 6 gameplay + 16384 particle vẫn đúng |
 
 ---
 
