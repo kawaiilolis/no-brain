@@ -1,0 +1,84 @@
+// Pure C++ game types, AABB collision and enemy FSM.
+// No Vulkan / GLFW includes here: this file can be unit-tested or reused as-is.
+#pragma once
+
+namespace game {
+
+struct Vec2 {
+    float x;
+    float y;
+};
+
+// Axis-aligned bounding box on the z = 0 gameplay plane.
+struct AABB {
+    Vec2 min;
+    Vec2 max;
+};
+
+enum class EntityKind {
+    Player,
+    Enemy,
+    Object,
+};
+
+enum class EnemyState {
+    Idle,
+    Patrol,
+    Chase,
+    Attack,
+};
+
+const char* enemyStateName(EnemyState state);
+
+// Visible half-size of the gameplay plane, supplied by the camera/window layer.
+struct ViewBounds {
+    float halfWidth;
+    float halfHeight;
+};
+
+// A sprite in the game world. entities_[0] is the player; enemies also use the FSM fields.
+struct Entity {
+    EntityKind kind = EntityKind::Enemy;
+    Vec2 pos{0.0f, 0.0f};       // world position on the z = 0 plane
+    Vec2 vel{0.0f, 0.0f};       // current velocity in world units/s
+    float rot = 0.0f;           // rotation around Z (radians)
+    float rotSpeed = 0.0f;      // radians per second
+    float baseScale = 1.0f;     // quad edge length in world units (used for AABB)
+    float scale = 1.0f;         // current visual scale (pulses while in Attack)
+
+    // Enemy FSM state
+    EnemyState state = EnemyState::Idle;
+    float stateTime = 0.0f;     // seconds spent in the current state
+
+    // Enemy FSM tuning (per enemy)
+    Vec2 home{0.0f, 0.0f};      // centre of the patrol area
+    float patrolRange = 0.30f;  // patrol between home.x - range and home.x + range
+    float patrolDir = 1.0f;     // +1 moving right, -1 moving left
+    float patrolSpeed = 0.24f;
+    float chaseSpeed = 0.60f;
+    float detectRadius = 1.00f; // player closer than this -> Chase
+    float attackRadius = 0.55f; // player closer than this -> Attack
+    float idleDuration = 1.0f;  // Idle -> Patrol after this many seconds
+
+    bool collidingWithPlayer = false;  // edge-trigger for "Hit" logging
+};
+
+inline constexpr float kSqrt2 = 1.41421356237f;
+
+// AABB from position + scale (rotation is ignored in this step).
+AABB makeAABB(Vec2 pos, float scale);
+
+// True when two AABBs overlap (strict, touching edges do not count).
+bool overlaps(const AABB& a, const AABB& b);
+
+float distance(Vec2 a, Vec2 b);
+
+// Keeps a whole sprite inside the visible area. Rotating sprites use the
+// half-diagonal (bounding circle). When `bounce` is true, velocity flips at walls.
+void keepInsideView(Entity& entity, const ViewBounds& bounds, bool rotating, bool bounce);
+
+// Advances one enemy: Idle/Patrol/Chase/Attack transitions, movement and rotation.
+// The player position and view bounds are read-only inputs; no Vulkan calls here.
+void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt);
+
+}  // namespace game

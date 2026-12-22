@@ -12,9 +12,10 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
 } camera;
 
-// Per-sprite model matrix (64 bytes) pushed before each draw call.
+// Per-sprite push constants (80 bytes): model matrix + state tint colour.
 layout(push_constant) uniform PushConstants {
     mat4 model;
+    vec4 tint;
 } pc;
 
 void main() {

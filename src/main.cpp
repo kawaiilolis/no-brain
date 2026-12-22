@@ -21,8 +21,10 @@
 //   * input + game loop with dt      -> mainLoop(), updateGame(dt), render()
 //                                       WASD / arrow keys, Esc to quit
 //   * multiple sprites + camera      -> CameraUBO (viewProj, 1/frame), PushConstants
-//                                       (64-byte model per sprite), Entity array,
+//                                       (model per sprite), Entity array,
 //                                       draw loop in recordCommandBuffer()
+//   * AABB collision + enemy FSM     -> src/game.h + src/game.cpp (pure C++, no Vulkan):
+//                                       Idle/Patrol/Chase/Attack, tint via push constants
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -48,8 +50,22 @@
 #include <vector>
 
 #include "stb_image.h"
+#include "game.h"
 
 namespace {
+
+using game::AABB;
+using game::distance;
+using game::Entity;
+using game::EnemyState;
+using game::EntityKind;
+using game::enemyStateName;
+using game::keepInsideView;
+using game::makeAABB;
+using game::overlaps;
+using game::updateEnemy;
+using game::Vec2;
+using game::ViewBounds;
 
 constexpr uint32_t kWidth = 1280;
 constexpr uint32_t kHeight = 720;
@@ -62,7 +78,6 @@ constexpr float kPlayerScale = 0.9f;       // quad is [-0.5, 0.5] -> half size 0
 constexpr float kCameraDistance = 2.4f;
 constexpr float kFovYDegrees = 45.0f;
 constexpr float kMaxDeltaTime = 0.1f;      // clamp after stalls / dragging the window
-constexpr float kSqrt2 = 1.41421356237f;   // bounding circle of a rotated quad
 
 const std::vector<const char*> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
@@ -200,15 +215,17 @@ struct Mat4 {
     float m[4][4];
 };
 
-struct Vec2 {
-    float x;
-    float y;
-};
-
 struct Vec3 {
     float x;
     float y;
     float z;
+};
+
+struct Vec4 {
+    float r;
+    float g;
+    float b;
+    float a;
 };
 
 // Static camera looking down -Z at the z = 0 gameplay plane.
@@ -341,22 +358,78 @@ struct alignas(16) CameraUBO {
     Mat4 viewProj;
 };
 
-// Per-sprite push constant (64 bytes): model matrix = T * Rz * S.
+// Per-sprite push constants (80 bytes): model matrix = T * Rz * S (vertex stage)
+// and the state tint colour (fragment stage). 80 < the guaranteed 128-byte minimum.
 struct alignas(16) PushConstants {
     Mat4 model;
+    Vec4 tint;
 };
 
 static_assert(sizeof(CameraUBO) == 64, "CameraUBO must be 64 bytes (mat4)");
-static_assert(sizeof(PushConstants) == 64, "Push constant block must be 64 bytes (mat4)");
+static_assert(sizeof(PushConstants) == 80, "Push constant block must be 64 + 16 = 80 bytes");
 
-// A sprite in the game world. entities_[0] is the player controlled by input.
-struct Entity {
-    Vec2 pos;               // world position on the z = 0 plane
-    Vec2 vel;               // world units per second
-    float rot = 0.0f;       // rotation around Z (radians)
-    float rotSpeed = 0.0f;  // radians per second
-    float scale = 1.0f;     // quad edge length in world units
-};
+// ---------------------------------------------------------------- state colours / entity factories
+
+// Enemy FSM colour (multiplied with the texture in the fragment shader):
+// Idle grey, Patrol blue, Chase yellow, Attack red. Player/object stay white.
+Vec4 enemyStateTint(EnemyState state) {
+    switch (state) {
+        case EnemyState::Idle: return {0.50f, 0.50f, 0.55f, 1.0f};
+        case EnemyState::Patrol: return {0.35f, 0.70f, 1.00f, 1.0f};
+        case EnemyState::Chase: return {1.00f, 0.85f, 0.20f, 1.0f};
+        case EnemyState::Attack: return {1.00f, 0.20f, 0.15f, 1.0f};
+    }
+    return {1.0f, 1.0f, 1.0f, 1.0f};
+}
+
+Vec4 entityTint(const Entity& entity) {
+    return entity.kind == EntityKind::Enemy
+        ? enemyStateTint(entity.state)
+        : Vec4{1.0f, 1.0f, 1.0f, 1.0f};
+}
+
+Entity makePlayerEntity() {
+    Entity entity;
+    entity.kind = EntityKind::Player;
+    entity.pos = {0.0f, 0.0f};
+    entity.baseScale = kPlayerScale;
+    entity.scale = kPlayerScale;
+    return entity;
+}
+
+Entity makeEnemyEntity(Vec2 home, float baseScale, float rot, float rotSpeed,
+                       float patrolRange, float patrolSpeed, float chaseSpeed,
+                       float idleDuration) {
+    Entity entity;
+    entity.kind = EntityKind::Enemy;
+    entity.pos = home;
+    entity.home = home;
+    entity.baseScale = baseScale;
+    entity.scale = baseScale;
+    entity.rot = rot;
+    entity.rotSpeed = rotSpeed;
+    entity.state = EnemyState::Idle;
+    entity.stateTime = 0.0f;
+    entity.patrolRange = patrolRange;
+    entity.patrolSpeed = patrolSpeed;
+    entity.patrolDir = (home.x <= 0.0f) ? 1.0f : -1.0f;  // first patrol toward the centre
+    entity.chaseSpeed = chaseSpeed;
+    entity.detectRadius = 1.00f;
+    entity.attackRadius = 0.55f;
+    entity.idleDuration = idleDuration;
+    return entity;
+}
+
+Entity makeObjectEntity(Vec2 pos, float baseScale, float rot, float rotSpeed) {
+    Entity entity;
+    entity.kind = EntityKind::Object;
+    entity.pos = pos;
+    entity.baseScale = baseScale;
+    entity.scale = baseScale;
+    entity.rot = rot;
+    entity.rotSpeed = rotSpeed;
+    return entity;
+}
 
 struct QueueFamilyIndices {
     std::optional<uint32_t> graphics;
@@ -1100,9 +1173,9 @@ private:
         dynamicState.dynamicStateCount = 2;
         dynamicState.pDynamicStates = dynamicStates;
 
-        // 64-byte model matrix per sprite via push constants (vertex stage).
+        // 80-byte push constants per sprite: model matrix (vertex) + tint (fragment).
         const VkPushConstantRange pushConstantRange{
-            VK_SHADER_STAGE_VERTEX_BIT,
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
             0,
             sizeof(PushConstants),
         };
@@ -1140,7 +1213,7 @@ private:
         vkDestroyShaderModule(device_, fragModule, nullptr);
         vkDestroyShaderModule(device_, vertModule, nullptr);
 
-        std::cout << "Graphics pipeline created (push constants: 64-byte model matrix).\n";
+        std::cout << "Graphics pipeline created (push constants: 80-byte model + tint).\n";
     }
 
     VkShaderModule createShaderModule(const std::vector<char>& code) const {
@@ -1682,33 +1755,15 @@ private:
         return viewHalfHeight() * viewAspect();
     }
 
-    // Keeps the whole sprite inside the visible world area. Rotating sprites use
-    // the half-diagonal (bounding circle) so no corner ever pokes outside.
-    void keepInsideView(Entity& entity, bool rotating, bool bounce) {
-        const float halfSprite = 0.5f * entity.scale * (rotating ? kSqrt2 : 1.0f);
-        const float maxX = std::max(0.0f, viewHalfWidth() - halfSprite);
-        const float maxY = std::max(0.0f, viewHalfHeight() - halfSprite);
-
-        if (entity.pos.x < -maxX) {
-            entity.pos.x = -maxX;
-            if (bounce) entity.vel.x = std::fabs(entity.vel.x);
-        } else if (entity.pos.x > maxX) {
-            entity.pos.x = maxX;
-            if (bounce) entity.vel.x = -std::fabs(entity.vel.x);
-        }
-        if (entity.pos.y < -maxY) {
-            entity.pos.y = -maxY;
-            if (bounce) entity.vel.y = std::fabs(entity.vel.y);
-        } else if (entity.pos.y > maxY) {
-            entity.pos.y = maxY;
-            if (bounce) entity.vel.y = -std::fabs(entity.vel.y);
-        }
+    ViewBounds viewBounds() const {
+        return {viewHalfWidth(), viewHalfHeight()};
     }
 
     // ---------------------------------------------------------------- game logic
 
     // Called once per frame with the elapsed time in seconds.
     // Movement is speed * dt, so it is independent of the frame rate.
+    // Vulkan is not touched here: input + pure game logic (AABB, FSM) only.
     void updateGame(float dt) {
         if (glfwGetKey(window_, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
             glfwSetWindowShouldClose(window_, GLFW_TRUE);
@@ -1743,15 +1798,42 @@ private:
             player.pos.x += dirX * kPlayerSpeed * dt;
             player.pos.y += dirY * kPlayerSpeed * dt;
         }
-        keepInsideView(player, false, false);
 
-        // Enemies / objects: drift with their own velocity, spin, bounce off the view edges.
+        const ViewBounds bounds = viewBounds();
+        keepInsideView(player, bounds, false, false);
+
+        const AABB playerBox = makeAABB(player.pos, player.baseScale);
+
         for (size_t i = 1; i < entities_.size(); ++i) {
             Entity& entity = entities_[i];
-            entity.pos.x += entity.vel.x * dt;
-            entity.pos.y += entity.vel.y * dt;
-            entity.rot += entity.rotSpeed * dt;
-            keepInsideView(entity, true, true);
+
+            if (entity.kind == EntityKind::Enemy) {
+                const EnemyState previous = entity.state;
+                updateEnemy(entity, player.pos, bounds, dt);
+
+                if (entity.state != previous) {
+                    std::cout << "[FSM] enemy[" << i << "]: "
+                              << enemyStateName(previous) << " -> "
+                              << enemyStateName(entity.state)
+                              << " (dist=" << distance(entity.pos, player.pos) << ")\n";
+                }
+
+                // AABB collision between the player and this enemy. Log only when an
+                // overlap starts, otherwise it would spam every frame while touching.
+                const AABB enemyBox = makeAABB(entity.pos, entity.baseScale);
+                if (overlaps(playerBox, enemyBox)) {
+                    if (!entity.collidingWithPlayer) {
+                        std::cout << "Hit: player-enemy[" << i << "]\n";
+                        entity.collidingWithPlayer = true;
+                    }
+                } else {
+                    entity.collidingWithPlayer = false;
+                }
+            } else {
+                // Static object: only spins in place.
+                entity.rot += entity.rotSpeed * dt;
+                keepInsideView(entity, bounds, true, false);
+            }
         }
     }
 
@@ -1825,11 +1907,14 @@ private:
                                 pipelineLayout_, 0, 1, &descriptorSets_[frameIndex],
                                 0, nullptr);
 
-        // One draw per entity: push its 64-byte model matrix, then draw the shared quad.
+        // One draw per entity: push its 80-byte model + tint block, then draw the shared quad.
         for (const Entity& entity : entities_) {
-            const PushConstants push{entityModelMatrix(entity)};
+            PushConstants push{};
+            push.model = entityModelMatrix(entity);
+            push.tint = entityTint(entity);
             vkCmdPushConstants(commandBuffer, pipelineLayout_,
-                               VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
             vkCmdDrawIndexed(commandBuffer,
                              static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
         }
@@ -1947,8 +2032,17 @@ private:
 
     void mainLoop() {
         std::cout << "Game loop: " << entities_.size() << " entities (1 player + "
-                  << (entities_.size() - 1)
-                  << " enemies/objects), WASD/arrows to move.\n";
+                  << (entities_.size() - 2) << " FSM enemies + 1 object), "
+                  << "WASD/arrows to move.\n";
+        for (size_t i = 1; i < entities_.size(); ++i) {
+            const Entity& entity = entities_[i];
+            if (entity.kind == EntityKind::Enemy) {
+                std::cout << "  enemy[" << i << "]: state=" << enemyStateName(entity.state)
+                          << ", detect=" << entity.detectRadius
+                          << ", attack=" << entity.attackRadius
+                          << ", idle=" << entity.idleDuration << "s\n";
+            }
+        }
 
         double previousTime = glfwGetTime();
         uint64_t renderedFrames = 0;
@@ -2189,14 +2283,17 @@ private:
 
     Camera camera_;
 
-    // entities_[0] = player (WASD/arrows); the rest are drifting enemies + one spinning object.
+    // entities_[0] = player (WASD/arrows).
+    // entities_[1..4] = FSM enemies (home, scale, rot, rotSpeed, patrolRange,
+    //                   patrolSpeed, chaseSpeed, idleDuration).
+    // entities_[5] = static spinning object.
     std::array<Entity, 6> entities_ = {{
-        {{0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f, 0.0f, kPlayerScale},      // player
-        {{-1.15f, 0.50f}, {-0.14f, 0.20f}, 0.25f, 0.50f, 0.46f},    // enemy 1, top-left
-        {{1.10f, 0.52f}, {0.13f, 0.22f}, -0.35f, -0.70f, 0.38f},    // enemy 2, top-right
-        {{-1.12f, -0.52f}, {-0.16f, -0.18f}, 0.55f, 0.35f, 0.52f},  // enemy 3, bottom-left
-        {{1.15f, -0.48f}, {0.15f, -0.20f}, -0.20f, -0.55f, 0.34f},  // enemy 4, bottom-right
-        {{0.0f, 0.68f}, {0.0f, 0.0f}, 0.10f, 0.20f, 0.40f},         // spinning object
+        makePlayerEntity(),
+        makeEnemyEntity({-1.15f, 0.50f}, 0.46f, 0.25f, 0.50f, 0.20f, 0.22f, 0.58f, 0.9f),
+        makeEnemyEntity({1.10f, 0.52f}, 0.38f, -0.35f, -0.70f, 0.18f, 0.26f, 0.64f, 1.2f),
+        makeEnemyEntity({-1.12f, -0.52f}, 0.52f, 0.55f, 0.35f, 0.20f, 0.20f, 0.56f, 1.5f),
+        makeEnemyEntity({1.15f, -0.48f}, 0.34f, -0.20f, -0.55f, 0.20f, 0.28f, 0.66f, 1.8f),
+        makeObjectEntity({0.0f, 0.68f}, 0.40f, 0.10f, 0.20f),
     }};
 
     int maxFrames_ = 0;

@@ -57,6 +57,7 @@ add_custom_target(shaders ALL DEPENDS "${VERT_SPV}" "${FRAG_SPV}")
 # --- Executable -------------------------------------------------------------
 add_executable(vulkan_and_game
     src/main.cpp
+    src/game.cpp
     src/stb_image_impl.cpp
 )
 add_dependencies(vulkan_and_game shaders)
