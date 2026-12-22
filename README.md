@@ -2204,5 +2204,3 @@ Không phá vỡ SSBO particle/entity/TLAS instance hiện có.
 - **Memory tracker**: `totalDeviceAllocated_`, `totalHostAllocated_` (log lúc exit)
 
 ---
-
-## Ghi chú khi chuyển sang Visual Studio 2022
