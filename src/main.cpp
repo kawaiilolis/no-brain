@@ -196,6 +196,18 @@ constexpr uint32_t kStageCount = 5;
 constexpr uint32_t kStageQueriesPerSlot = kStageCount * 2;
 constexpr uint32_t kStageLogInterval = 30;  // log per-stage ms every N frames
 
+// Step 10: TLAS update mode (BUILD vs UPDATE)
+enum class TlasUpdateMode {
+    Build,    // VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+    Update    // VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+};
+constexpr TlasUpdateMode kDefaultTlasMode = TlasUpdateMode::Update;
+constexpr VkBuildAccelerationStructureFlagBitsKHR kTlasBuildFlags =
+    VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+// For UPDATE mode, we can use PREFER_FAST_BUILD since we're rebuilding from scratch instances
+constexpr VkBuildAccelerationStructureFlagBitsKHR kTlasUpdateFlags =
+    VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+
 // Ray tracing (step 6): VK_KHR_ray_query, exactly one ray per fragment, inline
 // in the fragment shaders (no ray tracing pipeline). Each entity is a thin box
 // (the sprite quad extruded along Z) in the TLAS; rays travel in the z = 0 plane
@@ -965,10 +977,13 @@ struct SwapchainSupportDetails {
 
 class VulkanApp {
 public:
-    explicit VulkanApp(int maxFrames, bool mlpEnabled, bool forceLegacyParticles)
+    explicit VulkanApp(int maxFrames, bool mlpEnabled, bool forceLegacyParticles,
+                   bool noVsync, bool tlasRebuild)
         : maxFrames_(maxFrames),
           mlpEnabled_(mlpEnabled),
-          forceLegacyParticles_(forceLegacyParticles) {}
+          forceLegacyParticles_(forceLegacyParticles),
+          noVsync_(noVsync),
+          tlasRebuild_(tlasRebuild) {}
 
     void run() {
         try {
@@ -1045,6 +1060,7 @@ private:
         createTimestampQueryPool();
         createCommandBuffers();
         createRecordingWorkers();  // per-worker command pools + secondary command buffers + threads
+        createPipelineCache();     // Step 10: pipeline cache for faster pipeline creation
         createSyncObjects();
     }
 
@@ -1494,6 +1510,7 @@ private:
         enabled12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         enabled12.descriptorBindingPartiallyBound = VK_TRUE;
         enabled12.bufferDeviceAddress = VK_TRUE;
+        enabled12.timelineSemaphore = VK_TRUE;  // Step 10: timeline semaphore (Vulkan 1.2 feature)
         enabled12.pNext = &enabledRq;
 
         VkPhysicalDeviceFeatures2 enabledFeatures{};
@@ -1507,6 +1524,7 @@ private:
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
             VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
             VK_EXT_MESH_SHADER_EXTENSION_NAME,  // Step 9: always enabled (entity pipeline)
+            VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,  // Step 10: timeline semaphore
         };
 
         VkDeviceCreateInfo createInfo{};
@@ -1533,6 +1551,7 @@ private:
                   << (useMeshParticles_ ? ", particles task+mesh"
                                         : ", particles legacy via --legacy-particles")
                   << "; entity task+mesh always active)"
+                  << " + VK_KHR_timeline_semaphore"
                   << "; queues retrieved.\n";
 
         loadRayTracingFunctions();
@@ -1700,10 +1719,30 @@ private:
         return formats.front();
     }
 
-    static VkPresentModeKHR chooseSwapPresentMode(
-        const std::vector<VkPresentModeKHR>& presentModes) {
+    VkPresentModeKHR chooseSwapPresentMode(
+        const std::vector<VkPresentModeKHR>& presentModes) const {
+        if (noVsync_) {
+            // Prefer MAILBOX (triple buffering, low latency) then IMMEDIATE (no sync)
+            for (VkPresentModeKHR mode : presentModes) {
+                if (mode == VK_PRESENT_MODE_MAILBOX_KHR) {
+                    std::cout << "  Present mode: MAILBOX (--no-vsync)\n";
+                    return mode;
+                }
+            }
+            for (VkPresentModeKHR mode : presentModes) {
+                if (mode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                    std::cout << "  Present mode: IMMEDIATE (--no-vsync)\n";
+                    return mode;
+                }
+            }
+            std::cout << "  WARNING: MAILBOX/IMMEDIATE not supported, falling back to FIFO\n";
+        }
+        // Default: FIFO (vsync)
         for (VkPresentModeKHR mode : presentModes) {
             if (mode == VK_PRESENT_MODE_FIFO_KHR) {
+                if (noVsync_) {
+                    std::cout << "  WARNING: MAILBOX/IMMEDIATE not supported, using FIFO\n";
+                }
                 return mode;
             }
         }
@@ -2112,7 +2151,7 @@ private:
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
-        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+        check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &graphicsPipeline_),
               "vkCreateGraphicsPipelines");
 
@@ -2221,7 +2260,7 @@ private:
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
-        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+        check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &backgroundPipeline_),
               "vkCreateGraphicsPipelines");
 
@@ -2405,7 +2444,7 @@ private:
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
-        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+        check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &particlePipeline_),
               "vkCreateGraphicsPipelines");
 
@@ -2542,7 +2581,7 @@ private:
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
-        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+        check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &entityPipeline_),
               "vkCreateGraphicsPipelines(entity)");
 
@@ -2593,7 +2632,7 @@ private:
         pipelineInfo.stage = stage;
         pipelineInfo.layout = computePipelineLayout_;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
-        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+        check(vkCreateComputePipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                        nullptr, &computePipeline_),
               "vkCreateComputePipelines");
 
@@ -2643,7 +2682,7 @@ private:
             pipelineInfo.stage = stage;
             pipelineInfo.layout = entityComputePipelineLayout_;
             pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
-            check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+            check(vkCreateComputePipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                            nullptr, &pipeline),
                   "vkCreateComputePipelines(entity)");
             vkDestroyShaderModule(device_, module, nullptr);
@@ -2704,7 +2743,7 @@ private:
         pipelineInfo.stage = stage;
         pipelineInfo.layout = mlpPipelineLayout_;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
-        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
+        check(vkCreateComputePipelines(device_, pipelineCache_, 1, &pipelineInfo, nullptr,
                                        &mlpPipeline_),
               "vkCreateComputePipelines(mlp)");
 
@@ -2796,6 +2835,13 @@ private:
         check(vkAllocateMemory(device_, &allocInfo, nullptr, &memory),
               "vkAllocateMemory");
         check(vkBindBufferMemory(device_, buffer, memory, 0), "vkBindBufferMemory");
+
+        // Step 10: track memory allocations
+        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            totalDeviceAllocated_ += memoryRequirements.size;
+        } else {
+            totalHostAllocated_ += memoryRequirements.size;
+        }
     }
 
     VkCommandBuffer beginSingleTimeCommands() const {
@@ -3883,6 +3929,13 @@ private:
             findMemoryType(requirements.memoryTypeBits, properties);
         check(vkAllocateMemory(device_, &allocInfo, nullptr, &memory), "vkAllocateMemory");
         check(vkBindBufferMemory(device_, buffer, memory, 0), "vkBindBufferMemory");
+
+        // Step 10: track memory allocations
+        if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            totalDeviceAllocated_ += requirements.size;
+        } else {
+            totalHostAllocated_ += requirements.size;
+        }
     }
 
     VkDeviceAddress bufferAddress(VkBuffer buffer) const {
@@ -4362,6 +4415,40 @@ private:
                   << " primary command buffer(s) from the main command pool.\n";
     }
 
+    // Step 10: create pipeline cache for faster pipeline creation on subsequent runs
+    void createPipelineCache() {
+        pipelineCachePath_ = executableDir() / "pipeline.cache";
+
+        VkPipelineCacheCreateInfo cacheInfo{};
+        cacheInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+
+        // Try to load existing cache
+        std::vector<char> cacheData;
+        if (std::filesystem::exists(pipelineCachePath_)) {
+            std::ifstream file(pipelineCachePath_, std::ios::ate | std::ios::binary);
+            if (file.is_open()) {
+                const std::streamsize size = file.tellg();
+                if (size > 0) {
+                    cacheData.resize(static_cast<size_t>(size));
+                    file.seekg(0);
+                    file.read(cacheData.data(), size);
+                    cacheInfo.initialDataSize = cacheData.size();
+                    cacheInfo.pInitialData = cacheData.data();
+                    pipelineCacheLoaded_ = true;
+                    std::cout << "Pipeline cache loaded from " << pipelineCachePath_.string()
+                              << " (" << cacheData.size() << " bytes)\n";
+                }
+            }
+        }
+
+        check(vkCreatePipelineCache(device_, &cacheInfo, nullptr, &pipelineCache_),
+              "vkCreatePipelineCache");
+
+        if (!pipelineCacheLoaded_) {
+            std::cout << "Pipeline cache created (first run, no cache file found)\n";
+        }
+    }
+
     // Step 8 (multi-thread recording): each worker gets its own command pool on
     // the graphics queue family and one secondary command buffer per frame in
     // flight, then a persistent std::thread is started. Pools/buffers are created
@@ -4524,10 +4611,21 @@ private:
                   "vkCreateFence");
         }
 
+        // Step 10: create timeline semaphore for frame synchronization
+        VkSemaphoreTypeCreateInfo timelineCreateInfo{};
+        timelineCreateInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        timelineCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        timelineCreateInfo.initialValue = 0;
+
+        semaphoreInfo.pNext = &timelineCreateInfo;
+        check(vkCreateSemaphore(device_, &semaphoreInfo, nullptr, &timelineSemaphore_),
+              "vkCreateSemaphore(timeline)");
+        semaphoreInfo.pNext = nullptr;
+
         createRenderFinishedSemaphores();
         std::cout << "Synchronization objects created (" << kMaxFramesInFlight
                   << " frames in flight, " << renderFinishedSemaphores_.size()
-                  << " swapchain images).\n";
+                  << " swapchain images, timeline semaphore).\n";
     }
 
     void createRenderFinishedSemaphores() {
@@ -5045,13 +5143,30 @@ private:
         tlasGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
         tlasGeometry.geometry.instances = tlasInstancesData;
 
+        // Step 10: choose TLAS build mode (BUILD for first frame, UPDATE for subsequent frames
+        // unless --tlas-rebuild is specified). UPDATE mode is faster when instance count and
+        // BLAS references don't change (only transforms change).
+        const bool firstFrame = (framesSubmitted_ == 1);
+        const VkBuildAccelerationStructureModeKHR tlasMode =
+            (firstFrame || tlasRebuild_ || tlasMode_ == TlasUpdateMode::Build)
+                ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+                : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        const VkBuildAccelerationStructureFlagBitsKHR tlasFlags =
+            (tlasMode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
+                ? kTlasBuildFlags
+                : kTlasUpdateFlags;
+
         VkAccelerationStructureBuildGeometryInfoKHR tlasBuild{};
         tlasBuild.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
         tlasBuild.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-        tlasBuild.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-        tlasBuild.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        tlasBuild.flags = tlasFlags;
+        tlasBuild.mode = tlasMode;
         tlasBuild.geometryCount = 1;
         tlasBuild.pGeometries = &tlasGeometry;
+        // For UPDATE mode, we must provide the source acceleration structure to update
+        if (tlasMode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) {
+            tlasBuild.srcAccelerationStructure = tlasSlot.tlas;
+        }
         tlasBuild.dstAccelerationStructure = tlasSlot.tlas;
         tlasBuild.scratchData.deviceAddress = tlasSlot.scratchAddress;
 
@@ -5063,6 +5178,19 @@ private:
         rt_.cmdBuildAccelerationStructures(commandBuffer, 1, &tlasBuild, tlasRanges);
         writeStageTimestamp(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                             kStageTlasBuild, true);
+
+        // Log TLAS mode only on first frame or when mode changes
+        static TlasUpdateMode lastLoggedMode = TlasUpdateMode::Build;
+        if (firstFrame || (tlasMode_ != lastLoggedMode) || tlasRebuild_) {
+            if (firstFrame) {
+                std::cout << "  TLAS mode: BUILD (first frame)\n";
+            } else if (tlasRebuild_ || tlasMode_ == TlasUpdateMode::Build) {
+                std::cout << "  TLAS mode: BUILD (forced by --tlas-rebuild)\n";
+            } else {
+                std::cout << "  TLAS mode: UPDATE\n";
+            }
+            lastLoggedMode = tlasMode_;
+        }
 
         // Make the freshly built TLAS visible to the fragment shader ray queries.
         VkMemoryBarrier tlasBarrier{};
@@ -5127,13 +5255,10 @@ private:
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
     }
 
-    // Step 9 + 10: acquire -> submit -> present with fences/semaphores.
-    // Draws the current game state; it does not advance gameplay or read input.
+    // Step 9 + 10: acquire -> submit -> present with fences + timeline semaphore signal.
+    // Timeline semaphore is signaled each frame (for monitoring) but NOT waited on;
+    // the standard fence-based double-buffering handles frame pacing correctly.
     void render() {
-        check(vkWaitForFences(device_, 1, &inFlightFences_[currentFrame_], VK_TRUE,
-                              UINT64_MAX),
-              "vkWaitForFences");
-
         // The frame that previously used this slot has finished on the GPU: read and
         // log the compute dispatch time it recorded (slot is now free for reuse).
         collectStageTimings(currentFrame_);
@@ -5157,12 +5282,16 @@ private:
             check(result, "vkAcquireNextImageKHR");
         }
 
+        // Wait for this frame's fence (protects command buffer + per-slot resources)
+        check(vkWaitForFences(device_, 1, &inFlightFences_[currentFrame_], VK_TRUE, UINT64_MAX),
+              "vkWaitForFences");
         check(vkResetFences(device_, 1, &inFlightFences_[currentFrame_]),
               "vkResetFences");
         check(vkResetCommandBuffer(commandBuffers_[currentFrame_], 0),
               "vkResetCommandBuffer");
 
         slotFrameNumber_[currentFrame_] = ++framesSubmitted_;
+
         // Step 8: wake the two worker threads first so they record their secondary
         // command buffers while the main thread records compute + TLAS in the
         // primary buffer. recordCommandBuffer() waits for them before executing
@@ -5180,8 +5309,18 @@ private:
             renderFinishedSemaphores_[imageIndex],
         };
 
+        // Step 10: timeline semaphore signal info (signaled but not waited on;
+        // standard double-buffered fences handle frame pacing).
+        VkTimelineSemaphoreSubmitInfo timelineSubmitInfo{};
+        timelineSubmitInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        timelineSubmitInfo.waitSemaphoreValueCount = 0;
+        timelineSubmitInfo.pWaitSemaphoreValues = nullptr;
+        timelineSubmitInfo.signalSemaphoreValueCount = 1;
+        timelineSubmitInfo.pSignalSemaphoreValues = &framesSubmitted_;
+
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submitInfo.pNext = &timelineSubmitInfo;
         submitInfo.waitSemaphoreCount = 1;
         submitInfo.pWaitSemaphores = waitSemaphores;
         submitInfo.pWaitDstStageMask = waitStages;
@@ -5831,6 +5970,24 @@ private:
         cleanupSwapchain();
 
         if (device_ != VK_NULL_HANDLE) {
+            // Step 10: save pipeline cache to disk
+            if (pipelineCache_ != VK_NULL_HANDLE) {
+                size_t cacheSize = 0;
+                VkResult result = vkGetPipelineCacheData(device_, pipelineCache_, &cacheSize, nullptr);
+                if (result == VK_SUCCESS && cacheSize > 0) {
+                    std::vector<char> cacheData(cacheSize);
+                    result = vkGetPipelineCacheData(device_, pipelineCache_, &cacheSize, cacheData.data());
+                    if (result == VK_SUCCESS) {
+                        std::ofstream file(pipelineCachePath_, std::ios::binary);
+                        if (file.is_open()) {
+                            file.write(cacheData.data(), static_cast<std::streamsize>(cacheData.size()));
+                            std::cout << "Pipeline cache saved to " << pipelineCachePath_.string()
+                                      << " (" << cacheData.size() << " bytes)\n";
+                        }
+                    }
+                }
+            }
+
             if (mlpDescriptorSetLayout_ != VK_NULL_HANDLE) {
                 vkDestroyDescriptorSetLayout(device_, mlpDescriptorSetLayout_, nullptr);
                 mlpDescriptorSetLayout_ = VK_NULL_HANDLE;
@@ -5838,6 +5995,14 @@ private:
             if (descriptorSetLayout_ != VK_NULL_HANDLE) {
                 vkDestroyDescriptorSetLayout(device_, descriptorSetLayout_, nullptr);
                 descriptorSetLayout_ = VK_NULL_HANDLE;
+            }
+            if (pipelineCache_ != VK_NULL_HANDLE) {
+                vkDestroyPipelineCache(device_, pipelineCache_, nullptr);
+                pipelineCache_ = VK_NULL_HANDLE;
+            }
+            if (timelineSemaphore_ != VK_NULL_HANDLE) {
+                vkDestroySemaphore(device_, timelineSemaphore_, nullptr);
+                timelineSemaphore_ = VK_NULL_HANDLE;
             }
             vkDestroyDevice(device_, nullptr);
             device_ = VK_NULL_HANDLE;
@@ -5866,6 +6031,15 @@ private:
             glfwTerminate();
             glfwInitialized_ = false;
         }
+
+        // Step 10: log memory allocation summary
+        std::cout << "\nMemory allocation summary:\n"
+                  << "  Device-local (VRAM): " << (totalDeviceAllocated_ / 1024.0 / 1024.0)
+                  << " MB\n"
+                  << "  Host-visible (RAM):  " << (totalHostAllocated_ / 1024.0 / 1024.0)
+                  << " MB\n"
+                  << "  Total:               " << ((totalDeviceAllocated_ + totalHostAllocated_) / 1024.0 / 1024.0)
+                  << " MB\n";
     }
 
     // ---------------------------------------------------------------- members
@@ -6092,6 +6266,22 @@ private:
     int maxFrames_ = 0;
     bool mlpEnabled_ = true;  // false with --fsm: pure C++ FSM path (no MLP dispatches)
     bool forceLegacyParticles_ = false;  // true with --legacy-particles: skip mesh pipeline
+    bool noVsync_ = false;        // --no-vsync: use MAILBOX/IMMEDIATE present mode
+    bool tlasRebuild_ = false;    // --tlas-rebuild: force full rebuild every frame
+    TlasUpdateMode tlasMode_ = kDefaultTlasMode;  // current TLAS update mode
+
+    // Step 10: timeline semaphore for frame synchronization
+    VkSemaphore timelineSemaphore_ = VK_NULL_HANDLE;
+    uint64_t timelineValue_ = 0;
+
+    // Step 10: pipeline cache
+    VkPipelineCache pipelineCache_ = VK_NULL_HANDLE;
+    std::filesystem::path pipelineCachePath_;
+    bool pipelineCacheLoaded_ = false;
+
+    // Step 10: memory allocator statistics
+    uint64_t totalDeviceAllocated_ = 0;
+    uint64_t totalHostAllocated_ = 0;
 };
 
 }  // namespace
@@ -6100,6 +6290,8 @@ int main(int argc, char** argv) {
     int maxFrames = 0;
     bool mlpEnabled = true;
     bool forceLegacyParticles = false;
+    bool noVsync = false;
+    bool tlasRebuild = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -6109,12 +6301,18 @@ int main(int argc, char** argv) {
             mlpEnabled = false;
         } else if (argument == "--legacy-particles") {
             forceLegacyParticles = true;
+        } else if (argument == "--no-vsync") {
+            noVsync = true;
+        } else if (argument == "--tlas-rebuild") {
+            tlasRebuild = true;
         } else if (argument == "--help" || argument == "-h") {
-            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles]\n"
+            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles] [--no-vsync] [--tlas-rebuild]\n"
                          "  --frames N           render N frames, then exit (0 = run until window closes)\n"
                          "  --fsm                disable the GPU MLP policy and use the pure C++ FSM only\n"
                          "  --legacy-particles   use the old particle.vert instanced quad draw instead of\n"
-                         "                       the VK_EXT_mesh_shader task+mesh particle pipeline\n";
+                         "                       the VK_EXT_mesh_shader task+mesh particle pipeline\n"
+                         "  --no-vsync           disable vsync (use MAILBOX or IMMEDIATE present mode)\n"
+                         "  --tlas-rebuild       force TLAS full rebuild every frame (instead of UPDATE mode)\n";
             return EXIT_SUCCESS;
         } else {
             std::cerr << "Unknown argument: " << argument << "\n";
@@ -6128,7 +6326,7 @@ int main(int argc, char** argv) {
               << ", " << kWidth << "x" << kHeight << ")\n";
 
     try {
-        VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles);
+        VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";

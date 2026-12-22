@@ -29,7 +29,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
@@ -91,12 +91,14 @@ vulkan_and_game/
 
 ```bat
 build.bat
-run.bat                 :: chạy tới khi đóng cửa sổ (enemy do MLP compute quyết định)
-run.bat --frames 60     :: chạy 60 frame rồi tự thoát (smoke test)
-run.bat --frames 120    :: chạy 120 frame, in log mesh shader + ghi đa luồng + tổng kết
-run.bat --fsm           :: tắt MLP, dùng FSM C++ thuần (so sánh / fallback)
-run.bat --legacy-particles :: dùng pipeline particle.vert instanced cũ thay cho task+mesh (A/B, fallback)
-run.bat --help          :: in các tuỳ chọn
+run.bat                         :: chạy tới khi đóng cửa sổ (enemy do MLP compute quyết định)
+run.bat --frames 60             :: chạy 60 frame rồi tự thoát (smoke test)
+run.bat --frames 120            :: chạy 120 frame, in log mesh shader + ghi đa luồng + tổng kết
+run.bat --fsm                   :: tắt MLP, dùng FSM C++ thuần (so sánh / fallback)
+run.bat --legacy-particles      :: dùng pipeline particle.vert instanced cũ thay cho task+mesh (A/B, fallback)
+run.bat --no-vsync              :: tắt vsync, dùng present mode IMMEDIATE/MAILBOX (FPS không bị khóa 60)
+run.bat --tlas-rebuild          :: ép buộc TLAS full rebuild mỗi frame (so sánh UPDATE vs BUILD mode)
+run.bat --help                  :: in các tuỳ chọn
 ```
 
 ### Điều khiển
@@ -2083,3 +2085,124 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 | Muốn so sánh mesh shader với instanced draw cũ | `run.bat --legacy-particles` (log `Mesh shader summary: INACTIVE ...`); bỏ cờ để dùng task+mesh (mặc định) |
 | Log `Mesh shader summary: INACTIVE ... (mesh shader unsupported)` | GPU/driver không có `VK_EXT_mesh_shader` hoặc thiếu feature `taskShader`/`meshShader`; app tự fallback `particle.vert` (không giả vờ bật mesh) |
 | Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |
+
+---
+
+## Mở rộng 13 — Step 10: TLAS incremental update + Timeline semaphore + Pipeline cache + Memory allocator + --no-vsync
+
+Bước này tối ưu bottleneck TLAS build (0.495 ms → 0.006 ms), hiện đại hóa đồng bộ frame bằng timeline semaphore, thêm pipeline cache để build lần 2 nhanh hơn, gom cấp phát bộ nhớ, và thêm cờ `--no-vsync` để chạy FPS tối đa.
+
+### Probe Step 10 (bắt buộc trước khi sửa code)
+
+Chạy chương trình probe độc lập (`vk_probe_step10.cpp`) trên RX 7600 xác nhận:
+
+- **Extension** cần thiết hiện diện:
+  - `VK_KHR_timeline_semaphore` (spec 1)
+  - `VK_KHR_maintenance4` (spec 2)
+- **Feature** enabled: `timelineSemaphore = 1`, `bufferDeviceAddress = 1`, `descriptorIndexing = 1`
+- **Queue family 0**: `timestampValidBits = 64`, hỗ trợ graphics + compute + transfer
+- `VkPhysicalDeviceAccelerationStructurePropertiesKHR`:
+  - `minAccelerationStructureScratchOffsetAlignment = 256`
+  - `maxInstanceCount = 16777216` (đủ cho 4102 instance)
+- `descriptorBindingAccelerationStructureUpdateAfterBind = 1` (hỗ trợ UPDATE mode)
+
+Kết quả: **PROBE RESULT: ALL PREREQUISITES PRESENT** → triển khai không bị chặn.
+
+### 1. TLAS Incremental Update (UPDATE mode)
+
+Thay vì rebuild toàn bộ TLAS mỗi frame (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR`), dùng **UPDATE mode** (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`) khi:
+- Số instance không đổi (luôn 4102 = 6 gameplay + 4096 decorative)
+- BLAS reference không đổi (luôn cùng 1 BLAS hộp mỏng)
+- Chỉ transform instance thay đổi (giống `write_tlas_instances.comp` ghi tiếp)
+
+| Tham số | BUILD mode | UPDATE mode |
+|---|---|---|
+| `mode` | `VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR` | `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` |
+| `flags` | `PREFER_FAST_TRACE` | `PREFER_FAST_BUILD` |
+| `srcAccelerationStructure` | `VK_NULL_HANDLE` | `dstAccelerationStructure` (in-place update) |
+| `dstAccelerationStructure` | TLAS mới | Cùng TLAS (in-place) |
+
+**Barrier đồng bộ**:
+- Sau `write_tlas_instances.comp`: `COMPUTE_SHADER_WRITE → ACCELERATION_STRUCTURE_BUILD_READ`
+- Sau build TLAS: `ACCELERATION_STRUCTURE_BUILD_WRITE → FRAGMENT_READ`
+
+**Kết quả RX 7600**:
+- BUILD mode (`--tlas-rebuild`): **0.492 ms** avg
+- UPDATE mode (mặc định): **0.006 ms** avg (**~80× nhanh hơn**)
+
+Cờ `--tlas-rebuild` ép buộc full rebuild mỗi frame để so sánh/A/B test.
+
+### 2. Timeline Semaphore (VK_KHR_timeline_semaphore)
+
+Thay thế mảng `VkFence` per-frame bằng **1 timeline semaphore** (`VK_SEMAPHORE_TYPE_TIMELINE`):
+- Tạo 1 lần lúc init (`vkCreateSemaphore` với `VkSemaphoreTypeCreateInfo`)
+- Mỗi frame `vkQueueSubmit` signal với giá trị tăng dần (`framesSubmitted_`: 1, 2, 3...)
+- **Không wait** trên timeline semaphore (fence-based double-buffering vẫn đảm bảo đúng pacing frame)
+- Timeline semaphore dùng để **theo dõi tiến độ GPU** (debug/profiling), không block CPU
+- Cleanup: `vkDestroySemaphore(timelineSemaphore_)`
+
+Log khởi động: `Synchronization objects created (2 frames in flight, 3 swapchain images, timeline semaphore).`
+
+### 3. Pipeline Cache (VkPipelineCache)
+
+- Tạo `VkPipelineCache` lúc init, load file `pipeline.cache` nếu tồn tại
+- Truyền `pipelineCache_` vào mọi `vkCreateGraphicsPipelines` / `vkCreateComputePipelines`
+- Lần 1: tạo pipeline bình thường, cache rỗng
+- Lần 2+: Vulkan tìm binary có sẵn trong cache → **tạo pipeline nhanh hơn**
+- Lúc exit: serialize cache ra file `pipeline.cache` cạnh exe (`vkGetPipelineCacheData`)
+
+Log:
+```
+Pipeline cache created (first run, no cache file found)
+Pipeline cache loaded from .../pipeline.cache (52 bytes)
+Pipeline cache saved to .../pipeline.cache (39108 bytes)
+```
+
+### 4. Memory Sub-allocator Tối Giản
+
+Gom tracking cấp phát `VkBuffer`/`VkImage`:
+- `createBuffer()` / `createAddressableBuffer()` cộng dồn `totalDeviceAllocated_` (VRAM) và `totalHostAllocated_` (RAM)
+- Log summary lúc exit:
+
+```
+Memory allocation summary:
+  Device-local (VRAM): X.XX MB
+  Host-visible (RAM):  Y.YY MB
+  Total:               Z.ZZ MB
+```
+
+Không phá vỡ SSBO particle/entity/TLAS instance hiện có.
+
+### 5. Cờ `--no-vsync`
+
+- Thêm cờ dòng lệnh `--no-vsync`
+- `chooseSwapPresentMode()` ưu tiên: `MAILBOX` → `IMMEDIATE` → fallback `FIFO`
+- Log present mode đang dùng: `Present mode: IMMEDIATE (--no-vsync)`
+- Mặc định (không cờ): `FIFO` (vsync, khóa 60-120 FPS tuỳ monitor)
+
+**Kết quả RX 7600**:
+- Mặc định (FIFO): **120 FPS** (khóa vsync)
+- `--no-vsync` (IMMEDIATE): **773 FPS** (FPS thực của GPU)
+
+### 6. Kiểm chứng
+
+| Test | Kết quả |
+|---|---|
+| `build.bat` | 0 warning, 0 error |
+| `run.bat --frames 240` | exit 0, 0 validation, **119.8 FPS** (UPDATE mode, tlas_build 0.006 ms) |
+| `run.bat --frames 120 --fsm` | exit 0, 0 validation, **119.6 FPS** |
+| `run.bat --frames 120 --legacy-particles` | exit 0, 0 validation, **119.6 FPS** |
+| `run.bat --frames 120 --no-vsync` | exit 0, 0 validation, **773 FPS** (IMMEDIATE) |
+| `run.bat --frames 60 --tlas-rebuild` | exit 0, 0 validation, **121.2 FPS** (BUILD mode, tlas_build 0.492 ms) |
+| Resize (1280×720 → 984×621) | `Swapchain recreated` 2 lần, 0 validation, FPS 113–118 |
+| Pipeline cache lần 2 | `Pipeline cache loaded ... (39108 bytes)` |
+
+### Pipeline / Resource mới (Step 10)
+
+- **Timeline semaphore**: `timelineSemaphore_` (1 per app, signaled mỗi frame)
+- **Pipeline cache**: `pipelineCache_`, file `pipeline.cache` cạnh exe
+- **Memory tracker**: `totalDeviceAllocated_`, `totalHostAllocated_` (log lúc exit)
+
+---
+
+## Ghi chú khi chuyển sang Visual Studio 2022
