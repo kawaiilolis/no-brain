@@ -1,6 +1,9 @@
-# Vulkan Triangle — Windows 11 + AMD RX 7600
+# Vulkan Sprite — Windows 11 + AMD RX 7600
 
-Project C++20/CMake vẽ tam giác bằng Vulkan, đi đúng 10 bước đã đặt ra.
+Project C++20/CMake vẽ một sprite có texture bằng Vulkan: bắt đầu từ 10 bước dựng tam giác,
+sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer + descriptor set (MVP)** và
+**texture + sampler**.
+
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
 
@@ -13,19 +16,28 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 60 frame, không có thông báo validation nào |
+| Chạy thử | 60 frame + resize cửa sổ, không có thông báo validation nào |
+| Nội dung | Quad có texture (`textures/sprite.png`, 512×512 RGBA), MVP động, alpha blend |
 
 ## Cấu trúc
 
 ```
 vulkan_and_game/
-├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc
+├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc, copy shader/texture
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
-│   ├── triangle.vert       # tam giác sinh bằng gl_VertexIndex
-│   └── triangle.frag
-└── src/main.cpp            # toàn bộ 10 bước
+│   ├── sprite.vert         # vertex input (pos/color/uv) + MVP từ UBO
+│   └── sprite.frag         # sample sampler2D * vertex color
+├── textures/
+│   └── sprite.png          # sprite 512×512 RGBA (alpha)
+├── tools/
+│   └── generate_sprite.py  # script Pillow tạo lại sprite.png
+├── third_party/
+│   └── stb_image.h         # load PNG/JPG (public domain)
+└── src/
+    ├── main.cpp            # toàn bộ 10 bước + 3 phần mở rộng
+    └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
 ```
 
 ## Build và chạy
@@ -208,24 +220,27 @@ views + render pass + pipeline + framebuffers + render-finished semaphores.
 
 ## Bước 8 — Shader + pipeline
 
-`shaders/triangle.vert` sinh 3 đỉnh từ `gl_VertexIndex` (không cần vertex buffer), mỗi đỉnh
-một màu; `triangle.frag` xuất màu đó.
+`shaders/sprite.vert` nhận vertex từ buffer: `inPosition` (location 0), `inColor` (1),
+`inTexCoord` (2), nhân vị trí với `ubo.mvp` (set 0, binding 0). `sprite.frag` sample
+`texSampler` (set 0, binding 1) rồi nhân với màu vertex.
 
 CMake dùng `glslc`:
 
 ```cmake
-glslc -fshader-stage=vert --target-env=vulkan1.3 triangle.vert -o triangle.vert.spv
-glslc -fshader-stage=frag --target-env=vulkan1.3 triangle.frag -o triangle.frag.spv
+glslc -fshader-stage=vert --target-env=vulkan1.3 sprite.vert -o sprite.vert.spv
+glslc -fshader-stage=frag --target-env=vulkan1.3 sprite.frag -o sprite.frag.spv
 ```
 
 `createGraphicsPipeline()`:
 
 - 2 shader stage, `pName = "main"`.
-- Vertex input rỗng (vị trí sinh trong shader).
+- Vertex input: 1 binding, stride `sizeof(Vertex)` = 28 byte; 3 attribute
+  (`R32G32_SFLOAT` pos, `R32G32B32_SFLOAT` color, `R32G32_SFLOAT` uv).
 - Topology `TRIANGLE_LIST`.
 - Dynamic state `VIEWPORT` + `SCISSOR` (set lúc record command buffer).
-- Không depth/stencil, không blend, không cull.
-- Pipeline layout rỗng (chưa cần descriptor).
+- Không depth/stencil, không cull; **alpha blend bật** (SRC_ALPHA / ONE_MINUS_SRC_ALPHA)
+  để góc trong suốt của sprite hiển thị đúng.
+- Pipeline layout có 1 descriptor set layout (UBO + sampler).
 
 ## Bước 9 — Command buffer + vòng lặp
 
@@ -235,17 +250,20 @@ glslc -fshader-stage=frag --target-env=vulkan1.3 triangle.frag -o triangle.frag.
 begin render pass (clear màu nền 0.03, 0.03, 0.05)
 bind pipeline
 set viewport + scissor theo extent
-draw 3 vertex
+bind vertex buffer + index buffer (uint32)
+bind descriptor set của frame (UBO + sampler)
+vkCmdDrawIndexed(6 index)
 end render pass
 ```
 
 `drawFrame()` mỗi frame:
 
 1. `vkWaitForFences` chờ frame slot trước xong.
-2. `vkAcquireNextImageKHR` lấy swapchain image.
-3. Reset fence + command buffer, record lại.
-4. `vkQueueSubmit` với wait `imageAvailable`, signal `renderFinished`.
-5. `vkQueuePresentKHR`.
+2. Cập nhật UBO của frame bằng ma trận MVP mới.
+3. `vkAcquireNextImageKHR` lấy swapchain image.
+4. Reset fence + command buffer, record lại.
+5. `vkQueueSubmit` với wait `imageAvailable`, signal `renderFinished`.
+6. `vkQueuePresentKHR`.
 
 `mainLoop()` chạy `glfwPollEvents` + `drawFrame`; `--frames N` để tự thoát sau N frame.
 
@@ -260,7 +278,96 @@ end render pass
 - `vkDeviceWaitIdle` trước khi recreate/cleanup.
 
 Validation layer bật ở debug build (`VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils`).
-Lần chạy thử 60 frame không có message WARNING/ERROR nào.
+Lần chạy thử 60 frame và test resize đều không có message WARNING/ERROR nào.
+
+---
+
+## Mở rộng 1 — Vertex buffer + index buffer
+
+Thay vì sinh 3 đỉnh trong shader, chương trình đưa dữ liệu lên GPU:
+
+- `vertices_`: 4 đỉnh của một quad, mỗi đỉnh gồm `pos[2]`, `color[3]`, `texCoord[2]`.
+  Góc trên-trái là `(-0.5, +0.5)` với UV `(0, 0)`; góc dưới-phải là `(+0.5, -0.5)` với UV `(1, 1)`.
+- `indices_ = {0, 1, 2, 2, 3, 0}` — 2 tam giác = 6 index.
+
+`createVertexBuffer()` / `createIndexBuffer()` dùng pattern staging buffer:
+
+1. Tạo buffer `HOST_VISIBLE | HOST_COHERENT` (staging), `vkMapMemory`, memcpy dữ liệu.
+2. Tạo buffer đích `DEVICE_LOCAL` với usage `TRANSFER_DST | VERTEX_BUFFER`
+   (hoặc `INDEX_BUFFER`).
+3. `copyBuffer()` ghi một command buffer one-time (`beginSingleTimeCommands` →
+   `vkCmdCopyBuffer` → submit → `vkQueueWaitIdle`) để copy staging → device-local.
+4. Hủy staging buffer + memory.
+
+Output:
+
+```
+Vertex buffer created: 4 vertices, 112 bytes.
+Index buffer created: 6 indices, 24 bytes.
+```
+
+Lúc vẽ: `vkCmdBindVertexBuffers` + `vkCmdBindIndexBuffer(UINT32)` +
+`vkCmdDrawIndexed(6, 1, 0, 0, 0)`.
+
+## Mở rộng 2 — Uniform buffer + descriptor set (MVP)
+
+`UniformBufferObject` chứa một `mat4 mvp` (64 byte, column-major khớp GLSL). Có
+`kMaxFramesInFlight = 2` uniform buffer, mỗi frame một buffer + một descriptor set để
+GPU đang đọc buffer frame cũ mà CPU vẫn ghi được buffer frame mới.
+
+- `createUniformBuffers()`: buffer `HOST_VISIBLE | HOST_COHERENT`, map sẵn một lần.
+- `createDescriptorSetLayout()`:
+  - binding 0: `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`, stage `VERTEX`.
+  - binding 1: `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`, stage `FRAGMENT`.
+- `createDescriptorPool()`: 2 UBO + 2 combined image sampler, `maxSets = 2`.
+- `createDescriptorSets()`: cấp 2 set, ghi `VkDescriptorBufferInfo` và
+  `VkDescriptorImageInfo` bằng `vkUpdateDescriptorSets`.
+
+`updateUniformBuffer(frameIndex)` chạy mỗi frame **sau `vkWaitForFences`** (lúc đó GPU đã
+dùng xong UBO của slot này):
+
+```
+model      = T(sin/cos) * Ry(sin) * Rx(sin) * Rz(sin) * S(0.9)
+view       = lookAt(eye = (0,0,2.4), center = 0, up = (0,1,0))
+projection = perspective(45°, aspect, 0.1, 100)   // Y flip cho Vulkan
+mvp        = projection * view * model
+```
+
+Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM): `perspectiveMatrix`,
+`lookAtMatrix`, `rotationX/Y/ZMatrix`, `translationMatrix`, `scaleMatrix`, `multiply`.
+`aspect` lấy từ `swapchainExtent_` mỗi frame nên resize không làm méo hình.
+
+## Mở rộng 3 — Texture + sampler
+
+Ảnh `textures/sprite.png` (512×512 RGBA, có alpha) được tạo bởi `tools/generate_sprite.py`.
+Nếu cần tạo lại: `python tools\generate_sprite.py` (cần Pillow + numpy).
+
+`createTextureImage()`:
+
+1. `stbi_load(..., STBI_rgb_alpha)` đọc file thành RGBA8.
+2. Staging buffer chứa pixel → `createImage()` với format `VK_FORMAT_R8G8B8A8_SRGB`,
+   tiling `OPTIMAL`, usage `TRANSFER_DST | SAMPLED`, memory `DEVICE_LOCAL`.
+3. `transitionImageLayout(UNDEFINED → TRANSFER_DST_OPTIMAL)`.
+4. `copyBufferToImage()` (`vkCmdCopyBufferToImage`).
+5. `transitionImageLayout(TRANSFER_DST_OPTIMAL → SHADER_READ_ONLY_OPTIMAL)`.
+6. Hủy staging buffer + pixel data (`stbi_image_free`).
+
+`createTextureImageView()` tạo `VkImageView` 2D; `createTextureSampler()` tạo sampler
+linear filtering, clamp-to-edge, không mipmap (`minLod = maxLod = 0`).
+
+Sampler + image view + UBO được ghi vào descriptor set ở binding 0/1. Fragment shader
+`texture(texSampler, fragTexCoord) * vec4(fragColor, 1.0)` cho ra sprite có nền trong suốt.
+
+Output:
+
+```
+Texture loaded: sprite.png (512x512, 4 channels -> R8G8B8A8_SRGB)
+Texture image view created.
+Texture sampler created (linear, clamp-to-edge).
+Uniform buffers created: 2 x 64 bytes (MVP).
+Descriptor pool created (2 sets).
+Descriptor sets written (UBO + combined image sampler).
+```
 
 ---
 
@@ -292,6 +399,6 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 |---|---|
 | `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm `%MSYS2_ROOT%\ucrt64\bin` vào PATH |
 | `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH=%MSYS2_ROOT%\ucrt64\bin` |
-| `Shader not found` | Build lại để CMake copy `build\shaders` cạnh exe |
+| `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
 | `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
 | Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |

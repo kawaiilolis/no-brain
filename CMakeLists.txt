@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(vulkan_and_game VERSION 1.0.0 LANGUAGES CXX)
+project(vulkan_and_game VERSION 1.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -33,43 +33,54 @@ set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(SHADER_BIN_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${SHADER_BIN_DIR}")
 
-set(VERT_SPV "${SHADER_BIN_DIR}/triangle.vert.spv")
-set(FRAG_SPV "${SHADER_BIN_DIR}/triangle.frag.spv")
+set(VERT_SPV "${SHADER_BIN_DIR}/sprite.vert.spv")
+set(FRAG_SPV "${SHADER_BIN_DIR}/sprite.frag.spv")
 
 add_custom_command(
     OUTPUT "${VERT_SPV}"
     COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=vert --target-env=vulkan1.3
-            "${SHADER_SRC_DIR}/triangle.vert" -o "${VERT_SPV}"
-    DEPENDS "${SHADER_SRC_DIR}/triangle.vert"
-    COMMENT "Compiling triangle.vert"
+            "${SHADER_SRC_DIR}/sprite.vert" -o "${VERT_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/sprite.vert"
+    COMMENT "Compiling sprite.vert"
     VERBATIM
 )
 add_custom_command(
     OUTPUT "${FRAG_SPV}"
     COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=frag --target-env=vulkan1.3
-            "${SHADER_SRC_DIR}/triangle.frag" -o "${FRAG_SPV}"
-    DEPENDS "${SHADER_SRC_DIR}/triangle.frag"
-    COMMENT "Compiling triangle.frag"
+            "${SHADER_SRC_DIR}/sprite.frag" -o "${FRAG_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/sprite.frag"
+    COMMENT "Compiling sprite.frag"
     VERBATIM
 )
 add_custom_target(shaders ALL DEPENDS "${VERT_SPV}" "${FRAG_SPV}")
 
 # --- Executable -------------------------------------------------------------
-add_executable(vulkan_and_game src/main.cpp)
+add_executable(vulkan_and_game
+    src/main.cpp
+    src/stb_image_impl.cpp
+)
 add_dependencies(vulkan_and_game shaders)
 
+target_include_directories(vulkan_and_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 target_link_libraries(vulkan_and_game PRIVATE Vulkan::Vulkan glfw)
 
 if(MSVC)
     target_compile_options(vulkan_and_game PRIVATE /W4 /permissive-)
+    target_compile_definitions(vulkan_and_game PRIVATE _CRT_SECURE_NO_WARNINGS)
+    set_source_files_properties(src/stb_image_impl.cpp PROPERTIES COMPILE_OPTIONS "/w")
 else()
     target_compile_options(vulkan_and_game PRIVATE -Wall -Wextra)
+    set_source_files_properties(src/stb_image_impl.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 
-# Keep the SPIR-V files next to the executable, in <exe_dir>/shaders.
+# Keep the SPIR-V files and textures next to the executable:
+#   <exe_dir>/shaders/*.spv
+#   <exe_dir>/textures/sprite.png
 add_custom_command(
     TARGET vulkan_and_game POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${SHADER_BIN_DIR}" "$<TARGET_FILE_DIR:vulkan_and_game>/shaders"
-    COMMENT "Copying SPIR-V shaders next to the executable"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/textures" "$<TARGET_FILE_DIR:vulkan_and_game>/textures"
+    COMMENT "Copying SPIR-V shaders and textures next to the executable"
 )
