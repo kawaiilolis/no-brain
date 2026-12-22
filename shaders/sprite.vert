@@ -7,12 +7,18 @@ layout(location = 2) in vec2 inTexCoord;
 layout(location = 0) out vec3 fragColor;
 layout(location = 1) out vec2 fragTexCoord;
 
-layout(set = 0, binding = 0) uniform UniformBufferObject {
-    mat4 mvp;
-} ubo;
+// One camera UBO shared by every sprite: view * projection.
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+} camera;
+
+// Per-sprite model matrix (64 bytes) pushed before each draw call.
+layout(push_constant) uniform PushConstants {
+    mat4 model;
+} pc;
 
 void main() {
-    gl_Position = ubo.mvp * vec4(inPosition, 0.0, 1.0);
+    gl_Position = camera.viewProj * pc.model * vec4(inPosition, 0.0, 1.0);
     fragColor = inColor;
     fragTexCoord = inTexCoord;
 }

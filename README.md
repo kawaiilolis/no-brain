@@ -1,9 +1,9 @@
 # Vulkan Sprite — Windows 11 + AMD RX 7600
 
-Project C++20/CMake vẽ một sprite có texture bằng Vulkan: bắt đầu từ 10 bước dựng tam giác,
-sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer + descriptor set (MVP)**,
-**texture + sampler** và **input + vòng lặp game có delta time** (điều khiển sprite bằng
-WASD / phím mũi tên).
+Project C++20/CMake vẽ nhiều sprite có texture bằng Vulkan: bắt đầu từ 10 bước dựng tam giác,
+sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer camera + descriptor set**,
+**texture + sampler**, **input + vòng lặp game có delta time** và **nhiều sprite + camera +
+push constant** (1 player điều khiển bằng WASD / mũi tên + 5 enemy/object).
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -18,8 +18,10 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
 | Chạy thử | 120 frame + resize cửa sổ + test phím, không có thông báo validation nào |
-| Nội dung | Quad có texture (`textures/sprite.png`, 512×512 RGBA), MVP động, alpha blend |
-| Điều khiển | `WASD` / phím mũi tên di chuyển, `Esc` thoát; tốc độ tính theo `dt` (giây) |
+| Nội dung | 6 sprite (1 player + 5 enemy/object) dùng chung texture `textures/sprite.png` (512×512 RGBA), alpha blend |
+| Camera | 1 `CameraUBO` (`view * projection`, 64 byte) cập nhật 1 lần/frame, dùng chung cho mọi sprite |
+| Model | Push constant 64 byte (`mat4 model`) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
+| Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ## Cấu trúc
 
@@ -29,7 +31,7 @@ vulkan_and_game/
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
-│   ├── sprite.vert         # vertex input (pos/color/uv) + MVP từ UBO
+│   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO viewProj + push constant model
 │   └── sprite.frag         # sample sampler2D * vertex color
 ├── textures/
 │   └── sprite.png          # sprite 512×512 RGBA (alpha)
@@ -38,7 +40,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 4 phần mở rộng
+    ├── main.cpp            # toàn bộ 10 bước + 5 phần mở rộng
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
 ```
 
@@ -236,8 +238,10 @@ views + render pass + pipeline + framebuffers + render-finished semaphores.
 ## Bước 8 — Shader + pipeline
 
 `shaders/sprite.vert` nhận vertex từ buffer: `inPosition` (location 0), `inColor` (1),
-`inTexCoord` (2), nhân vị trí với `ubo.mvp` (set 0, binding 0). `sprite.frag` sample
-`texSampler` (set 0, binding 1) rồi nhân với màu vertex.
+`inTexCoord` (2). Vị trí được nhân với `camera.viewProj` (set 0, binding 0 — UBO camera)
+rồi với `pc.model` (push constant 64 byte — model của từng sprite):
+`gl_Position = camera.viewProj * pc.model * vec4(inPosition, 0.0, 1.0)`.
+`sprite.frag` sample `texSampler` (set 0, binding 1) rồi nhân với màu vertex.
 
 CMake dùng `glslc`:
 
@@ -255,7 +259,8 @@ glslc -fshader-stage=frag --target-env=vulkan1.3 sprite.frag -o sprite.frag.spv
 - Dynamic state `VIEWPORT` + `SCISSOR` (set lúc record command buffer).
 - Không depth/stencil, không cull; **alpha blend bật** (SRC_ALPHA / ONE_MINUS_SRC_ALPHA)
   để góc trong suốt của sprite hiển thị đúng.
-- Pipeline layout có 1 descriptor set layout (UBO + sampler).
+- Pipeline layout có 1 descriptor set layout (UBO camera + sampler) và 1 push constant
+  range: `VK_SHADER_STAGE_VERTEX_BIT`, offset 0, size `sizeof(PushConstants)` = 64 byte.
 
 ## Bước 9 — Command buffer + vòng lặp
 
@@ -266,17 +271,19 @@ begin render pass (clear màu nền 0.03, 0.03, 0.05)
 bind pipeline
 set viewport + scissor theo extent
 bind vertex buffer + index buffer (uint32)
-bind descriptor set của frame (UBO + sampler)
-vkCmdDrawIndexed(6 index)
+bind descriptor set của frame (UBO camera + sampler)
+for mỗi entity:
+    vkCmdPushConstants(model 64 byte)
+    vkCmdDrawIndexed(6 index)
 end render pass
 ```
 
 `render()` mỗi frame:
 
 1. `vkWaitForFences` chờ frame slot trước xong.
-2. Cập nhật UBO của frame bằng ma trận MVP mới (theo `playerPos_` hiện tại).
+2. Cập nhật UBO camera của frame (`view * projection`) — 1 lần/frame, dùng cho mọi sprite.
 3. `vkAcquireNextImageKHR` lấy swapchain image.
-4. Reset fence + command buffer, record lại.
+4. Reset fence + command buffer, record lại (trong đó push model + draw từng entity).
 5. `vkQueueSubmit` với wait `imageAvailable`, signal `renderFinished`.
 6. `vkQueuePresentKHR`.
 
@@ -326,33 +333,40 @@ Index buffer created: 6 indices, 24 bytes.
 Lúc vẽ: `vkCmdBindVertexBuffers` + `vkCmdBindIndexBuffer(UINT32)` +
 `vkCmdDrawIndexed(6, 1, 0, 0, 0)`.
 
-## Mở rộng 2 — Uniform buffer + descriptor set (MVP)
+## Mở rộng 2 — Uniform buffer camera + descriptor set + push constant (model)
 
-`UniformBufferObject` chứa một `mat4 mvp` (64 byte, column-major khớp GLSL). Có
-`kMaxFramesInFlight = 2` uniform buffer, mỗi frame một buffer + một descriptor set để
-GPU đang đọc buffer frame cũ mà CPU vẫn ghi được buffer frame mới.
+`CameraUBO` chứa một `mat4 viewProj = projection * view` (64 byte, column-major khớp GLSL).
+Có `kMaxFramesInFlight = 2` buffer camera (mỗi frame-in-flight một buffer + một descriptor
+set để CPU ghi buffer frame mới trong khi GPU còn đọc buffer frame cũ). Đây là **một UBO
+camera dùng chung cho tất cả sprite**, không phải UBO riêng cho từng sprite.
 
 - `createUniformBuffers()`: buffer `HOST_VISIBLE | HOST_COHERENT`, map sẵn một lần.
 - `createDescriptorSetLayout()`:
-  - binding 0: `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`, stage `VERTEX`.
-  - binding 1: `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`, stage `FRAGMENT`.
+  - binding 0: `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`, stage `VERTEX` (camera).
+  - binding 1: `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`, stage `FRAGMENT` (texture).
 - `createDescriptorPool()`: 2 UBO + 2 combined image sampler, `maxSets = 2`.
 - `createDescriptorSets()`: cấp 2 set, ghi `VkDescriptorBufferInfo` và
   `VkDescriptorImageInfo` bằng `vkUpdateDescriptorSets`.
 
-`updateUniformBuffer(frameIndex)` chạy mỗi frame **sau `vkWaitForFences`** (lúc đó GPU đã
-dùng xong UBO của slot này):
+`updateCameraUBO(frameIndex)` chạy **đúng 1 lần mỗi frame** trong `render()`, sau
+`vkWaitForFences` (lúc đó GPU đã dùng xong UBO của slot này):
 
 ```
-model      = T(playerPos_.x, playerPos_.y, 0) * S(0.9)
-view       = lookAt(eye = (0,0,2.4), center = 0, up = (0,1,0))
-projection = perspective(45°, aspect, 0.1, 100)   // Y flip cho Vulkan
-mvp        = projection * view * model
+view       = lookAt(eye = camera_.eye = (0,0,2.4), target = 0, up = (0,1,0))
+projection = perspective(camera_.fovYDegrees = 45°, aspect, 0.1, 100)   // Y flip cho Vulkan
+viewProj   = projection * view
 ```
 
-Vị trí `playerPos_` do người chơi điều khiển trong `updateGame(dt)`; sprite không còn tự
-trôi/xoay theo thời gian. Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM):
-`perspectiveMatrix`, `lookAtMatrix`, `translationMatrix`, `scaleMatrix`, `multiply`.
+Model của từng sprite là push constant 64 byte (`PushConstants { Mat4 model; }`), được
+truyền bằng `vkCmdPushConstants(..., VK_SHADER_STAGE_VERTEX_BIT, 0, 64, &push)` ngay trước
+`vkCmdDrawIndexed` của sprite đó:
+
+```
+model = T(entity.pos.x, entity.pos.y, 0) * Rz(entity.rot) * S(entity.scale)
+```
+
+Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM): `perspectiveMatrix`,
+`lookAtMatrix`, `translationMatrix`, `rotationZMatrix`, `scaleMatrix`, `multiply`.
 `aspect` lấy từ `swapchainExtent_` mỗi frame nên resize không làm méo hình.
 
 ## Mở rộng 3 — Texture + sampler
@@ -382,7 +396,7 @@ Output:
 Texture loaded: sprite.png (512x512, 4 channels -> R8G8B8A8_SRGB)
 Texture image view created.
 Texture sampler created (linear, clamp-to-edge).
-Uniform buffers created: 2 x 64 bytes (MVP).
+Uniform buffers created: 2 x 64 bytes (camera viewProj, 1 update/frame).
 Descriptor pool created (2 sets).
 Descriptor sets written (UBO + combined image sampler).
 ```
@@ -401,28 +415,65 @@ while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
                                 0.0f, kMaxDeltaTime);   // kMaxDeltaTime = 0.1f
     previousTime = now;
 
-    updateGame(dt);   // đọc phím, di chuyển, giới hạn trong màn hình
-    render();         // cập nhật UBO + acquire/submit/present
+    updateGame(dt);   // đọc phím, di chuyển player + cập nhật enemy/object
+    render();         // cập nhật UBO camera + acquire/submit/present
 }
 ```
 
 - `updateGame(dt)`:
   - Đọc phím bằng `glfwGetKey()`: `W`/`↑`, `S`/`↓`, `A`/`←`, `D`/`→`; `Esc` đóng cửa sổ.
   - Chuẩn hóa vector hướng để đi chéo không nhanh hơn đi thẳng.
-  - `playerPos_ += dir * kPlayerSpeed * dt` với `kPlayerSpeed = 1.25` đơn vị world/giây —
+  - `entities_[0].pos += dir * kPlayerSpeed * dt` với `kPlayerSpeed = 1.25` đơn vị world/giây —
     quãng đường chỉ phụ thuộc thời gian giữ phím, không phụ thuộc FPS.
   - `dt` bị chặn tối đa `0.1 s` để sau khi kéo cửa sổ / treo máy sprite không nhảy vọt.
-  - `clampPlayerToScreen()` giữ **toàn bộ** sprite trong vùng nhìn thấy: nửa chiều cao
+  - `keepInsideView()` giữ **toàn bộ** sprite trong vùng nhìn thấy: nửa chiều cao
     `kCameraDistance * tan(fovY/2)`, nửa chiều rộng nhân thêm `aspect`; trừ đi nửa kích thước
-    sprite (`0.5 * kPlayerScale`) rồi `std::clamp`.
+    sprite (`0.5 * scale`, sprite xoay dùng nửa đường chéo `scale * √2 / 2`) rồi kẹp vào biên.
 - `render()`: chỉ vẽ trạng thái hiện tại, không đọc phím và không thay đổi gameplay.
-  Bên trong vẫn như cũ: chờ fence → ghi UBO → acquire → record → submit → present.
-- `updateUniformBuffer(frameIndex)` chỉ dùng `playerPos_`, nên khi không bấm phím sprite
-  đứng yên; resize cửa sổ vẫn giữ đúng tỉ lệ nhờ `aspect` lấy từ swapchain.
+  Bên trong: chờ fence → ghi UBO camera → acquire → record (push model + draw từng entity)
+  → submit → present.
+- `updateCameraUBO(frameIndex)` chỉ phụ thuộc camera + `aspect`, nên khi không bấm phím
+  player đứng yên; resize cửa sổ vẫn giữ đúng tỉ lệ nhờ `aspect` lấy từ swapchain.
 
 Kiểm chứng: giữ `D` 0.65 s sprite dịch phải ~295 px (đúng `1.25 × 0.65` đơn vị world quy đổi
 theo 720 px / chiều cao thế giới nhìn thấy); giữ `D` lâu dừng ở mép phải; giữ `W` + `←` đi
 chéo lên-trái và dừng ở mép trên, không bị cắt.
+
+## Mở rộng 5 — Nhiều sprite + camera + push constant
+
+- **`struct Entity`**: `pos` (`Vec2`), `vel` (`Vec2`), `rot`, `rotSpeed`, `scale` — mỗi
+  sprite là một phần tử trong mảng CPU `std::array<Entity, 6> entities_`.
+- **`entities_[0]` = player** (scale 0.9, điều khiển bằng WASD/mũi tên, không tự xoay).
+  **`entities_[1..4]` = 4 enemy** ở 4 góc phần tư, mỗi enemy có `vel` và `rotSpeed` riêng,
+  trôi + xoay theo `dt` và nảy lại khi chạm mép màn hình (`keepInsideView(..., bounce = true)`).
+  **`entities_[5]` = object** đứng yên ở giữa phía trên, xoay chậm tại chỗ.
+- **`struct Camera`**: `eye = (0, 0, 2.4)`, `target = 0`, `up = (0, 1, 0)`, `fovY = 45°`,
+  `near = 0.1`, `far = 100`. `updateCameraUBO()` ghi `projection * view` vào UBO camera
+  1 lần/frame; tất cả sprite dùng chung descriptor set của frame đó.
+- **Push constant model**: `recordCommandBuffer()` bind vertex buffer, index buffer,
+  descriptor set **một lần**, rồi lặp qua `entities_`:
+
+  ```cpp
+  for (const Entity& entity : entities_) {
+      const PushConstants push{entityModelMatrix(entity)};  // T * Rz * S, 64 byte
+      vkCmdPushConstants(commandBuffer, pipelineLayout_,
+                         VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+      vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
+  }
+  ```
+
+  Nhờ vậy chỉ tốn 1 descriptor set/frame và 1 UBO camera/frame; model của từng sprite
+  không cần cấp buffer hay ghi descriptor riêng.
+- **Chưa có** va chạm/AI/âm thanh/UI: các sprite có thể chồng lên nhau khi player đi vào,
+  enemy không đuổi theo player mà chỉ tuần tra trong góc phần tư của nó.
+- Validation sạch vì push constant range (64 byte, `VERTEX_BIT`) khớp chính xác với
+  `layout(push_constant)` trong shader và `vkCmdPushConstants` được gọi sau khi đã bind
+  pipeline + pipeline layout.
+
+Kiểm chứng: `run.bat --frames 120` → `Game loop: 6 entities (1 player + 5 enemies/objects)`,
+0 WARNING/ERROR; ảnh chụp xác nhận đủ 6 sprite (player to ở giữa, 4 enemy ở 4 góc, object
+xoay phía trên), enemy tự di chuyển/xoay giữa 2 lần chụp, player dịch phải khi giữ `D` và
+lên-trái khi giữ `W` + `←`; resize cửa sổ vẫn sạch validation.
 
 ---
 

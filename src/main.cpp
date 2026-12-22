@@ -20,6 +20,9 @@
 //                                       createTextureSampler()
 //   * input + game loop with dt      -> mainLoop(), updateGame(dt), render()
 //                                       WASD / arrow keys, Esc to quit
+//   * multiple sprites + camera      -> CameraUBO (viewProj, 1/frame), PushConstants
+//                                       (64-byte model per sprite), Entity array,
+//                                       draw loop in recordCommandBuffer()
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -59,6 +62,7 @@ constexpr float kPlayerScale = 0.9f;       // quad is [-0.5, 0.5] -> half size 0
 constexpr float kCameraDistance = 2.4f;
 constexpr float kFovYDegrees = 45.0f;
 constexpr float kMaxDeltaTime = 0.1f;      // clamp after stalls / dragging the window
+constexpr float kSqrt2 = 1.41421356237f;   // bounding circle of a rotated quad
 
 const std::vector<const char*> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
@@ -207,6 +211,16 @@ struct Vec3 {
     float z;
 };
 
+// Static camera looking down -Z at the z = 0 gameplay plane.
+struct Camera {
+    Vec3 eye{0.0f, 0.0f, kCameraDistance};
+    Vec3 target{0.0f, 0.0f, 0.0f};
+    Vec3 up{0.0f, 1.0f, 0.0f};
+    float fovYDegrees = kFovYDegrees;
+    float nearPlane = 0.1f;
+    float farPlane = 100.0f;
+};
+
 Mat4 identityMatrix() {
     Mat4 r{};
     r.m[0][0] = 1.0f;
@@ -243,6 +257,17 @@ Mat4 scaleMatrix(float s) {
     r.m[0][0] = s;
     r.m[1][1] = s;
     r.m[2][2] = s;
+    return r;
+}
+
+Mat4 rotationZMatrix(float angle) {
+    const float c = std::cos(angle);
+    const float s = std::sin(angle);
+    Mat4 r = identityMatrix();
+    r.m[0][0] = c;
+    r.m[0][1] = s;
+    r.m[1][0] = -s;
+    r.m[1][1] = c;
     return r;
 }
 
@@ -311,8 +336,26 @@ struct Vertex {
     float texCoord[2];
 };
 
-struct alignas(16) UniformBufferObject {
-    Mat4 mvp;
+// Camera uniform block: view * projection, one per frame in flight, shared by all sprites.
+struct alignas(16) CameraUBO {
+    Mat4 viewProj;
+};
+
+// Per-sprite push constant (64 bytes): model matrix = T * Rz * S.
+struct alignas(16) PushConstants {
+    Mat4 model;
+};
+
+static_assert(sizeof(CameraUBO) == 64, "CameraUBO must be 64 bytes (mat4)");
+static_assert(sizeof(PushConstants) == 64, "Push constant block must be 64 bytes (mat4)");
+
+// A sprite in the game world. entities_[0] is the player controlled by input.
+struct Entity {
+    Vec2 pos;               // world position on the z = 0 plane
+    Vec2 vel;               // world units per second
+    float rot = 0.0f;       // rotation around Z (radians)
+    float rotSpeed = 0.0f;  // radians per second
+    float scale = 1.0f;     // quad edge length in world units
 };
 
 struct QueueFamilyIndices {
@@ -1057,10 +1100,19 @@ private:
         dynamicState.dynamicStateCount = 2;
         dynamicState.pDynamicStates = dynamicStates;
 
+        // 64-byte model matrix per sprite via push constants (vertex stage).
+        const VkPushConstantRange pushConstantRange{
+            VK_SHADER_STAGE_VERTEX_BIT,
+            0,
+            sizeof(PushConstants),
+        };
+
         VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
         pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         pipelineLayoutInfo.setLayoutCount = 1;
         pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout_;
+        pipelineLayoutInfo.pushConstantRangeCount = 1;
+        pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
         check(vkCreatePipelineLayout(device_, &pipelineLayoutInfo, nullptr,
                                      &pipelineLayout_),
               "vkCreatePipelineLayout");
@@ -1088,7 +1140,7 @@ private:
         vkDestroyShaderModule(device_, fragModule, nullptr);
         vkDestroyShaderModule(device_, vertModule, nullptr);
 
-        std::cout << "Graphics pipeline created.\n";
+        std::cout << "Graphics pipeline created (push constants: 64-byte model matrix).\n";
     }
 
     VkShaderModule createShaderModule(const std::vector<char>& code) const {
@@ -1475,7 +1527,7 @@ private:
     // ---------------------------------------------------------------- uniform buffers + descriptor sets
 
     void createUniformBuffers() {
-        const VkDeviceSize bufferSize = sizeof(UniformBufferObject);
+        const VkDeviceSize bufferSize = sizeof(CameraUBO);
 
         uniformBuffers_.resize(kMaxFramesInFlight);
         uniformBufferMemories_.resize(kMaxFramesInFlight);
@@ -1491,7 +1543,7 @@ private:
                   "vkMapMemory");
         }
         std::cout << "Uniform buffers created: " << kMaxFramesInFlight << " x "
-                  << bufferSize << " bytes (MVP).\n";
+                  << bufferSize << " bytes (camera viewProj, 1 update/frame).\n";
     }
 
     void createDescriptorPool() {
@@ -1529,7 +1581,7 @@ private:
             VkDescriptorBufferInfo bufferInfo{};
             bufferInfo.buffer = uniformBuffers_[i];
             bufferInfo.offset = 0;
-            bufferInfo.range = sizeof(UniformBufferObject);
+            bufferInfo.range = sizeof(CameraUBO);
 
             VkDescriptorImageInfo imageInfo{};
             imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1612,6 +1664,47 @@ private:
         }
     }
 
+    // ---------------------------------------------------------------- view / camera helpers
+
+    float viewAspect() const {
+        return swapchainExtent_.height > 0
+            ? static_cast<float>(swapchainExtent_.width) /
+                  static_cast<float>(swapchainExtent_.height)
+            : 1.0f;
+    }
+
+    // Visible half-size of the z = 0 plane in world units.
+    float viewHalfHeight() const {
+        return kCameraDistance * std::tan(kFovYDegrees * kPi / 360.0f);
+    }
+
+    float viewHalfWidth() const {
+        return viewHalfHeight() * viewAspect();
+    }
+
+    // Keeps the whole sprite inside the visible world area. Rotating sprites use
+    // the half-diagonal (bounding circle) so no corner ever pokes outside.
+    void keepInsideView(Entity& entity, bool rotating, bool bounce) {
+        const float halfSprite = 0.5f * entity.scale * (rotating ? kSqrt2 : 1.0f);
+        const float maxX = std::max(0.0f, viewHalfWidth() - halfSprite);
+        const float maxY = std::max(0.0f, viewHalfHeight() - halfSprite);
+
+        if (entity.pos.x < -maxX) {
+            entity.pos.x = -maxX;
+            if (bounce) entity.vel.x = std::fabs(entity.vel.x);
+        } else if (entity.pos.x > maxX) {
+            entity.pos.x = maxX;
+            if (bounce) entity.vel.x = -std::fabs(entity.vel.x);
+        }
+        if (entity.pos.y < -maxY) {
+            entity.pos.y = -maxY;
+            if (bounce) entity.vel.y = std::fabs(entity.vel.y);
+        } else if (entity.pos.y > maxY) {
+            entity.pos.y = maxY;
+            if (bounce) entity.vel.y = -std::fabs(entity.vel.y);
+        }
+    }
+
     // ---------------------------------------------------------------- game logic
 
     // Called once per frame with the elapsed time in seconds.
@@ -1641,60 +1734,47 @@ private:
             dirY -= 1.0f;
         }
 
-        // Normalize so diagonal movement is not faster than straight movement.
+        // entities_[0] is the player. Normalize so diagonal movement is not faster.
+        Entity& player = entities_[0];
         const float length = std::sqrt(dirX * dirX + dirY * dirY);
         if (length > 0.0f) {
             dirX /= length;
             dirY /= length;
-            playerPos_.x += dirX * kPlayerSpeed * dt;
-            playerPos_.y += dirY * kPlayerSpeed * dt;
+            player.pos.x += dirX * kPlayerSpeed * dt;
+            player.pos.y += dirY * kPlayerSpeed * dt;
         }
+        keepInsideView(player, false, false);
 
-        clampPlayerToScreen();
+        // Enemies / objects: drift with their own velocity, spin, bounce off the view edges.
+        for (size_t i = 1; i < entities_.size(); ++i) {
+            Entity& entity = entities_[i];
+            entity.pos.x += entity.vel.x * dt;
+            entity.pos.y += entity.vel.y * dt;
+            entity.rot += entity.rotSpeed * dt;
+            keepInsideView(entity, true, true);
+        }
     }
 
-    // Keep the whole sprite (not just its center) inside the visible world area.
-    void clampPlayerToScreen() {
-        const float aspect = swapchainExtent_.height > 0
-            ? static_cast<float>(swapchainExtent_.width) /
-                  static_cast<float>(swapchainExtent_.height)
-            : 1.0f;
+    // ---------------------------------------------------------------- per-frame camera UBO update
 
-        const float halfHeight =
-            kCameraDistance * std::tan(kFovYDegrees * kPi / 360.0f);
-        const float halfWidth = halfHeight * aspect;
-        const float halfSprite = 0.5f * kPlayerScale;
+    // One camera UBO per frame in flight, written once per frame before recording.
+    void updateCameraUBO(uint32_t frameIndex) {
+        const Mat4 view = lookAtMatrix(camera_.eye, camera_.target, camera_.up);
+        const Mat4 projection = perspectiveMatrix(
+            camera_.fovYDegrees * kPi / 180.0f, viewAspect(),
+            camera_.nearPlane, camera_.farPlane);
 
-        const float maxX = std::max(0.0f, halfWidth - halfSprite);
-        const float maxY = std::max(0.0f, halfHeight - halfSprite);
-
-        playerPos_.x = std::clamp(playerPos_.x, -maxX, maxX);
-        playerPos_.y = std::clamp(playerPos_.y, -maxY, maxY);
-    }
-
-    // ---------------------------------------------------------------- per-frame UBO update
-
-    void updateUniformBuffer(uint32_t frameIndex) {
-        const float aspect = swapchainExtent_.height > 0
-            ? static_cast<float>(swapchainExtent_.width) /
-                  static_cast<float>(swapchainExtent_.height)
-            : 1.0f;
-
-        // The model matrix only depends on the player position controlled by input.
-        const Mat4 model = multiply(
-            translationMatrix(playerPos_.x, playerPos_.y, 0.0f),
-            scaleMatrix(kPlayerScale));
-
-        const Mat4 view = lookAtMatrix({0.0f, 0.0f, kCameraDistance},
-                                       {0.0f, 0.0f, 0.0f},
-                                       {0.0f, 1.0f, 0.0f});
-        const Mat4 projection =
-            perspectiveMatrix(kFovYDegrees * kPi / 180.0f, aspect, 0.1f, 100.0f);
-
-        UniformBufferObject ubo{};
-        ubo.mvp = multiply(multiply(projection, view), model);
-
+        CameraUBO ubo{};
+        ubo.viewProj = multiply(projection, view);
         std::memcpy(uniformBuffersMapped_[frameIndex], &ubo, sizeof(ubo));
+    }
+
+    // Per-sprite model matrix: translate * rotate around Z * scale.
+    static Mat4 entityModelMatrix(const Entity& entity) {
+        return multiply(
+            multiply(translationMatrix(entity.pos.x, entity.pos.y, 0.0f),
+                     rotationZMatrix(entity.rot)),
+            scaleMatrix(entity.scale));
     }
 
     // ---------------------------------------------------------------- recording + drawing
@@ -1745,8 +1825,14 @@ private:
                                 pipelineLayout_, 0, 1, &descriptorSets_[frameIndex],
                                 0, nullptr);
 
-        vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices_.size()), 1,
-                         0, 0, 0);
+        // One draw per entity: push its 64-byte model matrix, then draw the shared quad.
+        for (const Entity& entity : entities_) {
+            const PushConstants push{entityModelMatrix(entity)};
+            vkCmdPushConstants(commandBuffer, pipelineLayout_,
+                               VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), &push);
+            vkCmdDrawIndexed(commandBuffer,
+                             static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
+        }
         vkCmdEndRenderPass(commandBuffer);
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
@@ -1760,7 +1846,8 @@ private:
               "vkWaitForFences");
 
         // The previous frame using this UBO slot has finished, so it is safe to overwrite it.
-        updateUniformBuffer(currentFrame_);
+        // The camera (view * projection) is updated once per frame for all sprites.
+        updateCameraUBO(currentFrame_);
 
         uint32_t imageIndex = 0;
         VkResult result = vkAcquireNextImageKHR(
@@ -1859,6 +1946,10 @@ private:
     }
 
     void mainLoop() {
+        std::cout << "Game loop: " << entities_.size() << " entities (1 player + "
+                  << (entities_.size() - 1)
+                  << " enemies/objects), WASD/arrows to move.\n";
+
         double previousTime = glfwGetTime();
         uint64_t renderedFrames = 0;
 
@@ -2096,7 +2187,18 @@ private:
     uint32_t currentFrame_ = 0;
     bool framebufferResized_ = false;
 
-    Vec2 playerPos_{0.0f, 0.0f};
+    Camera camera_;
+
+    // entities_[0] = player (WASD/arrows); the rest are drifting enemies + one spinning object.
+    std::array<Entity, 6> entities_ = {{
+        {{0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f, 0.0f, kPlayerScale},      // player
+        {{-1.15f, 0.50f}, {-0.14f, 0.20f}, 0.25f, 0.50f, 0.46f},    // enemy 1, top-left
+        {{1.10f, 0.52f}, {0.13f, 0.22f}, -0.35f, -0.70f, 0.38f},    // enemy 2, top-right
+        {{-1.12f, -0.52f}, {-0.16f, -0.18f}, 0.55f, 0.35f, 0.52f},  // enemy 3, bottom-left
+        {{1.15f, -0.48f}, {0.15f, -0.20f}, -0.20f, -0.55f, 0.34f},  // enemy 4, bottom-right
+        {{0.0f, 0.68f}, {0.0f, 0.0f}, 0.10f, 0.20f, 0.40f},         // spinning object
+    }};
+
     int maxFrames_ = 0;
 };
 
