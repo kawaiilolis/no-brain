@@ -54,18 +54,6 @@ void keepInsideView(Entity& entity, const ViewBounds& bounds, bool rotating, boo
 
 namespace {
 
-// Idle <-> Patrol <-> Chase <-> Attack transitions.
-void setState(Entity& enemy, EnemyState next) {
-    if (enemy.state == next) {
-        return;
-    }
-    enemy.state = next;
-    enemy.stateTime = 0.0f;
-    if (next != EnemyState::Attack) {
-        enemy.scale = enemy.baseScale;  // stop the attack pulse when leaving Attack
-    }
-}
-
 // Walk back to the patrol segment [left, right] at y = home.y, then move back and forth.
 void updatePatrol(Entity& enemy, const ViewBounds& bounds, float dt) {
     const float halfSprite = 0.5f * enemy.baseScale * kSqrt2;
@@ -132,49 +120,8 @@ void updateChase(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float 
     keepInsideView(enemy, bounds, true, false);
 }
 
-}  // namespace
-
-void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt) {
-    enemy.stateTime += dt;
-    enemy.rot += enemy.rotSpeed * dt;
-
-    const float dist = distance(enemy.pos, playerPos);
-
-    // ---- transitions (distance first, then time spent in the current state)
-    switch (enemy.state) {
-        case EnemyState::Idle:
-            if (dist <= enemy.attackRadius) {
-                setState(enemy, EnemyState::Attack);
-            } else if (dist <= enemy.detectRadius) {
-                setState(enemy, EnemyState::Chase);
-            } else if (enemy.stateTime >= enemy.idleDuration) {
-                setState(enemy, EnemyState::Patrol);
-            }
-            break;
-        case EnemyState::Patrol:
-            if (dist <= enemy.attackRadius) {
-                setState(enemy, EnemyState::Attack);
-            } else if (dist <= enemy.detectRadius) {
-                setState(enemy, EnemyState::Chase);
-            }
-            break;
-        case EnemyState::Chase:
-            if (dist <= enemy.attackRadius) {
-                setState(enemy, EnemyState::Attack);
-            } else if (dist > enemy.detectRadius) {
-                setState(enemy, EnemyState::Patrol);
-            }
-            break;
-        case EnemyState::Attack:
-            if (dist > enemy.detectRadius) {
-                setState(enemy, EnemyState::Patrol);
-            } else if (dist > enemy.attackRadius) {
-                setState(enemy, EnemyState::Chase);
-            }
-            break;
-    }
-
-    // ---- behaviour of the (possibly newly entered) state
+// Movement / scale behaviour of the current state (no stateTime/rot increment here).
+void runStateBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt) {
     switch (enemy.state) {
         case EnemyState::Idle:
             enemy.vel = {0.0f, 0.0f};
@@ -194,6 +141,58 @@ void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float 
             enemy.scale = enemy.baseScale * (1.0f + 0.10f * std::sin(enemy.stateTime * 18.0f));
             break;
     }
+}
+
+}  // namespace
+
+EnemyState fsmNextState(const Entity& enemy, Vec2 playerPos) {
+    const float dist = distance(enemy.pos, playerPos);
+
+    // Transitions: distance first, then time spent in the current state.
+    switch (enemy.state) {
+        case EnemyState::Idle:
+            if (dist <= enemy.attackRadius) return EnemyState::Attack;
+            if (dist <= enemy.detectRadius) return EnemyState::Chase;
+            if (enemy.stateTime >= enemy.idleDuration) return EnemyState::Patrol;
+            return EnemyState::Idle;
+        case EnemyState::Patrol:
+            if (dist <= enemy.attackRadius) return EnemyState::Attack;
+            if (dist <= enemy.detectRadius) return EnemyState::Chase;
+            return EnemyState::Patrol;
+        case EnemyState::Chase:
+            if (dist <= enemy.attackRadius) return EnemyState::Attack;
+            if (dist > enemy.detectRadius) return EnemyState::Patrol;
+            return EnemyState::Chase;
+        case EnemyState::Attack:
+            if (dist > enemy.detectRadius) return EnemyState::Patrol;
+            if (dist > enemy.attackRadius) return EnemyState::Chase;
+            return EnemyState::Attack;
+    }
+    return enemy.state;
+}
+
+void setEnemyState(Entity& enemy, EnemyState next) {
+    if (enemy.state == next) {
+        return;
+    }
+    enemy.state = next;
+    enemy.stateTime = 0.0f;
+    if (next != EnemyState::Attack) {
+        enemy.scale = enemy.baseScale;  // stop the attack pulse when leaving Attack
+    }
+}
+
+void updateEnemyBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt) {
+    enemy.stateTime += dt;
+    enemy.rot += enemy.rotSpeed * dt;
+    runStateBehavior(enemy, playerPos, bounds, dt);
+}
+
+void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt) {
+    enemy.stateTime += dt;
+    enemy.rot += enemy.rotSpeed * dt;
+    setEnemyState(enemy, fsmNextState(enemy, playerPos));
+    runStateBehavior(enemy, playerPos, bounds, dt);
 }
 
 }  // namespace game

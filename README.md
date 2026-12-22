@@ -4,13 +4,14 @@ Project C++20/CMake vẽ nhiều sprite có texture bằng Vulkan: bắt đầu 
 sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer camera + descriptor set**,
 **texture + sampler**, **input + vòng lặp game có delta time**, **nhiều sprite + camera +
 push constant**, **va chạm AABB + AI kẻ địch bằng FSM**, **nhiều texture bindless
-(descriptor indexing)**, **compute shader mô phỏng 16384 particle bằng GPU** và **ray tracing
+(descriptor indexing)**, **compute shader mô phỏng 16384 particle bằng GPU**, **ray tracing
 bằng `VK_KHR_ray_query`** (bóng + ánh sáng 2D đổ từ một đèn quay quanh lên sàn và 6 sprite,
-1 ray/pixel) — 1 player điều khiển bằng WASD / mũi tên + 4 enemy có trạng thái
-Idle/Patrol/Chase/Attack + 1 object xoay, mỗi loại dùng texture riêng trong một mảng
-`sampler2D[]`, cộng thêm đàn particle plasma/ember được compute pipeline độc lập cập nhật
-mỗi frame rồi vẽ bằng một instanced draw, và một **BLAS/TLAS** cập nhật mỗi frame để đổ bóng
-ray-traced.
+1 ray/pixel) và **MLP nhỏ `8 → 24 → 16 → 4` chạy bằng Vulkan compute shader** (~10 Hz) để
+4 enemy quyết định Idle/Patrol/Chase/Attack (FSM C++ giữ làm tham chiếu + fallback; `--fsm`
+chạy FSM thuần). Game có 1 player điều khiển bằng WASD / mũi tên + 4 enemy + 1 object xoay,
+mỗi loại dùng texture riêng trong một mảng `sampler2D[]`, cộng thêm đàn particle
+plasma/ember được compute pipeline độc lập cập nhật mỗi frame rồi vẽ bằng một instanced draw,
+và một **BLAS/TLAS** cập nhật mỗi frame để đổ bóng ray-traced.
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -24,23 +25,24 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ + test phím/FSM + visual test 3000 frame, không có thông báo validation nào |
-| Nội dung | 6 sprite (1 player + 4 enemy FSM + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
+| Chạy thử | 120 frame + resize cửa sổ + `--fsm` + test phím/MLP + visual test 3000 frame, không có thông báo validation nào |
+| Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
 | Ray tracing | `VK_KHR_ray_query` inline trong `sprite.frag` + `background.frag` (**1 ray/pixel**), bật `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + `VK_KHR_deferred_host_operations` + `VK_KHR_buffer_device_address` + feature `accelerationStructure`, `rayQuery`, `bufferDeviceAddress`; BLAS = hộp mỏng đơn vị (12 tam giác, 2364 byte), 2 TLAS slot (mỗi frame-in-flight 1 cái, 6 instance, 1816 byte + scratch 1176 byte), rebuild mỗi frame; binding 3 = `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` (fragment) |
 | Model + tint + texture | Push constant 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte padding) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
-| AI / va chạm | 4 enemy FSM Idle/Patrol/Chase/Attack (C++ thuần trong `src/game.cpp`), AABB player–enemy, log `Hit` khi chồng lấn |
+| AI / va chạm | 4 enemy Idle/Patrol/Chase/Attack; trạng thái do **MLP trên GPU** quyết định ở 10 Hz (fallback FSM C++), `--fsm` dùng FSM C++ thuần (`fsmNextState` trong `src/game.cpp`); AABB player–enemy, log `Hit` khi chồng lấn |
+| Enemy MLP | `mlp.comp` (GLSL 450): **8 → 24 → 16 → 4**, ReLU + softmax, **684 trọng số cố định** (2736 byte) trong SSBO (binding 0) + IO SSBO 4 × 64 byte (binding 1), descriptor set + pipeline riêng; 1 workgroup × 4 invocation = 4 enemy/dispatch, chạy **~10 Hz** (không phải mỗi frame), fence async + staging readback; argmax → state, FSM C++ làm tham chiếu + fallback |
 | Compute particles | Compute pipeline riêng (`particle.comp`, 256 invocation/workgroup, 64 workgroup/frame), SSBO 16384 × 32 byte = 512 KiB (`HOST_VISIBLE \| DEVICE_LOCAL`), binding 2 (vertex + compute), barrier `COMPUTE → VERTEX`, push constant compute 96 byte |
 | Vẽ particle | `particle.vert` + `particle.frag`, 1 instanced draw `vkCmdDraw(4, 16384)` (triangle-strip quad đọc SSBO qua `gl_InstanceIndex`), additive blend, không cần vertex buffer |
-| Hiệu năng | Compute dispatch ~0.004 ms/frame (GPU timestamp), 1280×720 ~117–121 FPS kể cả ray query (120 frame: 0.989 s = 121.3 FPS; 3000 frame visual test: avg 0.004 ms, 119.8 FPS) |
+| Hiệu năng | Compute dispatch particle ~0.004 ms/frame (GPU timestamp), MLP inference ~0.010 ms/batch 4 enemy (10 batch/s), 1280×720 ~119–121 FPS kể cả ray query (120 frame: 0.990 s = 121.2 FPS; 3000 frame visual test: particle avg 0.004 ms, MLP avg 0.0099 ms, 120.0 FPS) |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ## Cấu trúc
 
 ```
 vulkan_and_game/
-├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (7 shader), copy shader/texture
+├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (8 shader), copy shader/texture
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
@@ -50,7 +52,8 @@ vulkan_and_game/
 │   ├── background.frag     # sàn ray-traced: 1 shadow ray/pixel tới đèn qua TLAS, vẽ vùng sáng + bóng đổ
 │   ├── particle.comp       # compute: cập nhật pos/vel cho 16384 particle trong SSBO (hút về player, nổ khi Attack, dội biên)
 │   ├── particle.vert       # instanced quad: đọc particle SSBO qua gl_InstanceIndex, nhân camera.viewProj
-│   └── particle.frag       # đĩa sáng mềm thủ tục (không cần texture), additive blend
+│   ├── particle.frag       # đĩa sáng mềm thủ tục (không cần texture), additive blend
+│   └── mlp.comp            # compute: MLP 8 → 24 → 16 → 4 (ReLU + softmax), 1 invocation/enemy, đọc weights SSBO + IO SSBO, ~10 Hz
 ├── textures/
 │   ├── player.png          # badge "V VULKAN" 512×512 RGBA — player (bindless slot 0)
 │   ├── enemy_idle.png      # badge "GUARD" vuông bo góc, xám trung tính — enemy Idle/Patrol (slot 1)
@@ -59,13 +62,14 @@ vulkan_and_game/
 │   └── sprite.png          # texture đơn của Mở rộng 3 (giữ lại trong repo, không còn được load)
 ├── tools/
 │   ├── generate_textures.py # script Pillow tạo 4 texture bindless
-│   └── generate_sprite.py   # script Pillow tạo sprite.png (Mở rộng 3)
+│   ├── generate_sprite.py   # script Pillow tạo sprite.png (Mở rộng 3)
+│   └── train_enemy_mlp.py   # train offline MLP enemy bằng numpy (seed 0xC0FFEE) → 684 trọng số để nhúng vào C++
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 9 phần mở rộng (Vulkan + game loop + compute particles + ray tracing)
+    ├── main.cpp            # toàn bộ 10 bước + 10 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
-    ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, updateEnemy (FSM)
+    ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, fsmNextState/setEnemyState/updateEnemyBehavior/updateEnemy (FSM)
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
 ```
 
@@ -73,8 +77,10 @@ vulkan_and_game/
 
 ```bat
 build.bat
-run.bat                 :: chạy tới khi đóng cửa sổ
+run.bat                 :: chạy tới khi đóng cửa sổ (enemy do MLP compute quyết định)
 run.bat --frames 60     :: chạy 60 frame rồi tự thoát (smoke test)
+run.bat --fsm           :: tắt MLP, dùng FSM C++ thuần (so sánh / fallback)
+run.bat --help          :: in các tuỳ chọn
 ```
 
 ### Điều khiển
@@ -103,8 +109,12 @@ Player dùng `player.png` (badge "V VULKAN" nhiều màu), object xoay dùng `ob
 (bát giác cam có chữ X) — 4 texture khác nhau rõ rệt, chọn qua bindless index (Mở rộng 7).
 
 Đi lại gần enemy để thấy `Patrol → Chase → Attack`, chạy ra xa quá `detectRadius` để thấy nó
-quay về `Patrol`. Console in `[FSM] enemy[i]: Old -> New (dist=...)` mỗi lần đổi trạng thái và
-`Hit: player-enemy[i]` khi AABB của player chồng lấn enemy (chỉ in lúc bắt đầu va chạm).
+quay về `Patrol`. Mặc định (Mở rộng 10), quyết định trạng thái do **MLP trên compute shader**
+đưa ra ~10 lần/giây: console in `[MLP] t=...s enemy[i]: MLP action=... p=[...] conf=... |
+FSM ref=... (agree) dist=... stateTimeNorm=... | state Old -> New` cho từng enemy mỗi batch,
+và tổng kết `MLP summary: ...` khi thoát. Chạy `--fsm` để dùng FSM C++ thuần (giống bước 4–6):
+khi đó log là `[FSM] enemy[i]: Old -> New (dist=...)`. Ở cả hai chế độ, `Hit:
+player-enemy[i]` được in khi AABB của player chồng lấn enemy (chỉ in lúc bắt đầu va chạm).
 Bước này **chưa có phản ứng va chạm** (không đẩy nhau, không mất máu) — chỉ phát hiện và log.
 
 Nền màn hình luôn có **16384 particle** (Mở rộng 8): 60% plasma xanh bị hút xoáy về phía
@@ -120,6 +130,12 @@ hộp mỏng trong **TLAS** nên đổ **bóng ray-traced** sắc nét kéo dài
 Bản thân mỗi sprite cũng được chiếu sáng 2D bằng ray query (mặt hướng về đèn sáng hơn, phần
 bị vật khác che chỉ còn ánh sáng môi trường). Log khởi động in `[RT] active mode: ...` và
 thông số BLAS/TLAS.
+
+4 enemy lấy trạng thái từ **MLP nhỏ chạy trên GPU** (Mở rộng 10): `mlp.comp` tính
+`8 → 24 → 16 → 4` (ReLU + softmax) cho cả 4 enemy trong **1 workgroup** mỗi lần dispatch,
+chỉ ~10 Hz (không phải mỗi frame); CPU đọc xác suất qua staging buffer, log lại và so sánh
+với FSM C++ (`FSM ref`). Nếu kết quả không hợp lệ / độ tự tin < 0.34 / snapshot cũ thì FSM
+C++ quyết định thay (`FSM-fallback`); `--fsm` tắt hẳn MLP để chạy FSM thuần.
 
 Hoặc bằng PowerShell:
 
@@ -313,6 +329,8 @@ glslc -fshader-stage=frag --target-env=vulkan1.3 sprite.frag -o sprite.frag.spv
 glslc -fshader-stage=comp --target-env=vulkan1.3 particle.comp -o particle.comp.spv
 glslc -fshader-stage=vert --target-env=vulkan1.3 particle.vert -o particle.vert.spv
 glslc -fshader-stage=frag --target-env=vulkan1.3 particle.frag -o particle.frag.spv
+# Mở rộng 10 (MLP enemy policy):
+glslc -fshader-stage=comp --target-env=vulkan1.3 mlp.comp -o mlp.comp.spv
 ```
 
 `createGraphicsPipeline()`:
@@ -330,8 +348,9 @@ glslc -fshader-stage=frag --target-env=vulkan1.3 particle.frag -o particle.frag.
   `sizeof(PushConstants)` = 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` +
   12 byte padding).
 
-Ngoài ra còn 2 pipeline nữa: `particlePipeline_` (graphics, vẽ particle) và
-`computePipeline_` (compute, mô phỏng particle) — xem **Mở rộng 8**.
+Ngoài ra còn các pipeline khác: `backgroundPipeline_` (graphics, sàn ray-traced — Mở rộng 9),
+`particlePipeline_` (graphics, vẽ particle) + `computePipeline_` (compute, mô phỏng particle —
+Mở rộng 8) và `mlpPipeline_` (compute, MLP quyết định enemy — Mở rộng 10).
 
 ## Bước 9 — Command buffer + vòng lặp
 
@@ -640,6 +659,12 @@ mới thực thi hành vi:
   [FSM] enemy[2]: Attack -> Chase (dist=0.546446)
   [FSM] enemy[2]: Chase -> Patrol (dist=1.00513)
   ```
+
+- Từ **Mở rộng 10**, `updateEnemy()` được tách thành `fsmNextState()` (bảng chuyển trạng thái
+  thuần), `setEnemyState()` (đặt state + reset `stateTime` + tắt pulse Attack) và
+  `updateEnemyBehavior()` (chỉ chạy hành vi của state hiện tại). Mặc định `main.cpp` để MLP
+  quyết định trạng thái rồi gọi `updateEnemyBehavior()`; `fsmNextState()` vẫn là tham chiếu +
+  fallback, còn `updateEnemy()` (dùng khi chạy `--fsm`) giữ nguyên hành vi bước 4–6.
 
 ### Quan sát trạng thái bằng tint (trong push constant 96 byte)
 
@@ -1353,6 +1378,209 @@ recordCommandBuffer(frameIndex):
 
 ---
 
+## Mở rộng 10 — MLP nhỏ trên Vulkan compute shader cho quyết định của enemy
+
+Bước này thay **một phần quyết định trạng thái** của 4 enemy (Idle/Patrol/Chase/Attack) bằng
+một **MLP nhỏ chạy hoàn toàn trên GPU bằng Vulkan compute shader** (`shaders/mlp.comp`), không
+dùng DirectML/ONNX/PyTorch. Mỗi ~0.1 s (10 Hz, không phải mỗi frame) GPU tính forward pass cho
+**cả 4 enemy trong một workgroup**, CPU đọc 4 vector xác suất qua staging buffer, log ra kèm
+giá trị tham chiếu của FSM C++ rồi áp dụng `argmax` làm trạng thái mới. FSM C++ (`src/game.cpp`)
+vẫn giữ nguyên làm **tham chiếu để so sánh** và **fallback** khi kết quả GPU không hợp lệ; cờ
+`--fsm` tắt hẳn MLP để chạy lại đúng hành vi bước 4–6. AABB/`Hit`, input, resize, bindless
+textures, particle compute và ray-query shadows không đổi.
+
+### Kiến trúc mạng và trọng số
+
+```
+input 8 ──► Dense 24 + ReLU ──► Dense 16 + ReLU ──► Dense 4 + softmax ──► argmax
+```
+
+| Lớp | Kích thước | Tham số | Offset trong mảng float phẳng |
+|---|---|---|---|
+| Input | 8 | — | — |
+| Hidden 1 (`W1`, `b1`) | 8 → 24, ReLU | `24×8 + 24 = 216` | `W1 @ 0` (`[24][8]`, neuron-major), `b1 @ 192` |
+| Hidden 2 (`W2`, `b2`) | 24 → 16, ReLU | `16×24 + 16 = 400` | `W2 @ 216` (`[16][24]`), `b2 @ 600` |
+| Output (`W3`, `b3`) | 16 → 4, softmax | `4×16 + 4 = 68` | `W3 @ 616` (`[4][16]`), `b3 @ 680` |
+| **Tổng** | | **684 float = 2736 byte** | `kMlpWeightCount = 684` |
+
+- Thứ tự 4 output trùng `enum class EnemyState { Idle, Patrol, Chase, Attack }` (0..3).
+- Softmax ổn định số học: trừ `max(logit)` trước khi `exp`; `action = argmax(prob)`.
+- Trọng số **cố định** (không học online), nhúng thẳng trong `src/main.cpp` dưới dạng
+  `constexpr std::array<float, kMlpWeightCount> kMlpWeights` (684 số, min −5.56, max 5.18,
+  tất cả khác 0), upload **1 lần** lúc khởi tạo vào SSBO 2736 byte.
+- Được **train offline** bằng numpy thuần (`tools/train_enemy_mlp.py`, không cần PyTorch/ONNX):
+  seed `0xC0FFEE`, 120 000 mẫu train + 30 000 mẫu validation, Adam `lr = 3e-3` cosine decay,
+  12 000 step, batch 256. Target là **bảng chuyển trạng thái của FSM** (`attackRadius = 0.55`,
+  `detectRadius = 1.0`, Idle timeout tại `stateTimeNorm = 1.0`) → MLP học cách bắt chước FSM,
+  validation accuracy **99.44 %** (168/30 000 sai, chủ yếu sát ngưỡng). Chạy lại script cho ra
+  đúng 684 số như đã nhúng (`max_abs_diff = 0.0`).
+
+### Input (8 float) — CPU tính trong `submitMlpDecision()`
+
+| # | Tên | Công thức | Ý nghĩa |
+|---|---|---|---|
+| 0 | `distNorm` | `clamp(dist / detectRadius, 0, 3)` | Khoảng cách player–enemy chuẩn hoá theo `detectRadius = 1.0` (ngưỡng `attack = 0.55`, `detect = 1.0`) |
+| 1 | `angleNorm` | `clamp(atan2(dy, dx) / π, −1, 1)` | Hướng từ enemy tới player |
+| 2 | `stateTimeNorm` | `clamp(stateTime / idleDuration, 0, 2)` | Thời gian ở trạng thái hiện tại, chuẩn hoá theo `idleDuration` (timeout Idle tại 1.0) |
+| 3 | `playerMoving` | `0/1` | Player có đang giữ phím di chuyển không |
+| 4–7 | one-hot state | `Idle, Patrol, Chase, Attack` | Trạng thái hiện tại của enemy |
+
+`angleNorm` và `playerMoving` được đưa vào theo yêu cầu thiết kế (đủ 6–8 feature, sẵn sàng cho
+policy học được sau này); vì target hiện tại là bảng FSM chỉ phụ thuộc khoảng cách + thời gian
++ trạng thái nên MLP gần như bỏ qua 2 input này.
+
+### Shader `shaders/mlp.comp` + descriptor set / pipeline riêng
+
+- `#version 450`, `layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;` — **1
+  invocation / enemy**, 4 invocation = 4 enemy, nên mỗi lần chỉ `vkCmdDispatch(1, 1, 1)`.
+- Binding 0: `readonly buffer MlpWeights { float weights[]; }` — SSBO 2736 byte.
+- Binding 1: `buffer MlpIo { MlpEnemyIo enemies[4]; }` — SSBO 256 byte; mỗi phần tử **64 byte**
+  (std430, khớp `MlpEnemyIo` trong C++ với `static_assert`):
+  `vec4 inputA` (offset 0), `vec4 inputB` (16), `vec4 prob` (32), `int action` (48), `int pad[3]`
+  (52). CPU ghi `inputA/inputB`, shader ghi `prob/action`.
+- Descriptor set layout **riêng** (`mlpDescriptorSetLayout_`: 2 storage buffer, stage `COMPUTE`),
+  pipeline layout + compute pipeline **riêng** (`mlpPipeline_`, tạo trong `createMlpPipeline()`),
+  descriptor set riêng (`mlpDescriptorSet_`, cấp từ pool chung). Pool `createDescriptorPool()`
+  tăng lên **3 set** (`kMaxFramesInFlight + 1`) và **4 storage-buffer slot**
+  (`kMaxFramesInFlight` particle + 2 MLP).
+- 3 buffer nhỏ, đều ưu tiên `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (ReBAR trên RX 7600),
+  fallback `HOST_VISIBLE | HOST_COHERENT`:
+  - `mlpWeightsBuffer_`: 2736 byte, `STORAGE_BUFFER`, upload 1 lần bằng `vkMapMemory` rồi unmap.
+  - `mlpIoBuffer_`: 256 byte, `STORAGE_BUFFER | TRANSFER_SRC`, map thường trực để CPU ghi input.
+  - `mlpStagingBuffer_`: 256 byte, `TRANSFER_DST`, map thường trực để CPU đọc kết quả.
+- Timestamp query pool tăng từ 4 lên **6 query**: 4 query particle (2/frame-in-flight) +
+  `kMlpTimestampBase = 4` và `+1` ghi quanh `vkCmdDispatch` của MLP (chỉ trên các tick 10 Hz).
+- `MlpDecision` (CPU) giữ snapshot lúc submit: `stateBefore`, `fsmSuggestion`, `dist`,
+  `stateTimeNorm`, `simTime` để log/kiểm tra sau khi GPU trả kết quả.
+
+### Chạy bất đồng bộ ~10 Hz (không chặn frame)
+
+```
+mainLoop mỗi frame:
+    glfwPollEvents(); tính dt; simulationTime_ += dt
+    pollMlpResult()               -- vkGetFenceStatus: nếu fence signaled thì đọc staging + timestamps (không chờ)
+    updateGame(dt)                -- input/player, applyMlpDecisions(), updateEnemyBehavior() cho 4 enemy, AABB/Hit
+    submitMlpDecisionIfDue(dt)    -- cộng dồn dt, đủ 0.1 s thì submit batch mới (fence async)
+    render()                      -- particle compute + TLAS + render pass + present như cũ
+```
+
+- `mlpDecisionAccumulator_` khởi tạo bằng `kMlpDecisionPeriod = 0.1f` → batch đầu tiên được gửi
+  ngay cuối frame 1; sau đó cứ đủ 100 ms (độc lập FPS) gửi tiếp. Trong ~120 frame (≈1 s) có
+  đúng 10 batch.
+- `submitMlpDecision()` ghi feature vectors từ trạng thái game hiện tại, ghi command buffer
+  `mlpCommandBuffer_` (one-time): timestamp → barrier `HOST_WRITE → SHADER_READ` → bind
+  pipeline/descriptor → `vkCmdDispatch(1,1,1)` → timestamp → barrier `SHADER_WRITE → TRANSFER_READ`
+  → `vkCmdCopyBuffer(mlpIoBuffer_ → mlpStagingBuffer_, 256 byte)` → submit lên `graphicsQueue_`
+  với `mlpFence_`. Hàm **không chờ** GPU.
+- Mỗi lúc chỉ có 1 job MLP in-flight. Nếu tick 0.1 s sau mà job cũ chưa xong (GPU quá tải),
+  `submitMlpDecision()` mới `vkWaitForFences` + thu kết quả cũ trước khi ghi đè IO buffer.
+  `vkDeviceWaitIdle` lúc thoát cũng retire job cuối (nếu có) để fence sạch.
+- `collectMlpResult()` (gọi khi fence signaled) đọc 2 timestamp MLP, copy 256 byte từ staging
+  (memory coherent), rồi **kiểm tra hợp lệ** từng enemy: 4 xác suất hữu hạn trong `[−0.001, 1.001]`,
+  tổng ≈ 1 (`|sum − 1| ≤ 0.01`), `action` ∈ 0..3 và đúng bằng `argmax(prob)`, độ tự tin
+  `prob[action] ≥ kMlpFallbackConfidence = 0.34`. Không đạt → `valid = false`.
+- `applyMlpDecisions(playerPos)` (trong `updateGame()`, trước khi enemy hành động): nếu kết quả
+  hợp lệ **và** trạng thái enemy chưa đổi kể từ lúc submit (`stateBefore` khớp) thì gọi
+  `setEnemyState(enemy, mlpAction)`; ngược lại gọi `fsmNextState(enemy, playerPos)` làm
+  **FSM fallback** (và log `FSM-fallback`). Giữa các tick 10 Hz, enemy chỉ chạy
+  `updateEnemyBehavior()` theo trạng thái hiện tại (Patrol/Chase/Attack vẫn mượt mỗi frame).
+- `--fsm`: `mlpEnabled_ = false` → không gọi `pollMlpResult`/`submitMlpDecision`/`applyMlpDecisions`,
+  `updateGame()` gọi `updateEnemy()` mỗi frame như bước 4–6; log `[FSM]` và
+  `MLP summary: disabled (--fsm pure C++ FSM fallback mode).`
+
+### Refactor FSM trong `src/game.h` / `src/game.cpp`
+
+| Hàm | Vai trò |
+|---|---|
+| `fsmNextState(enemy, playerPos)` | Bảng chuyển trạng thái thuần (distance trước, rồi `stateTime` cho Idle), không sửa enemy; dùng làm tham chiếu + fallback |
+| `setEnemyState(enemy, next)` | Đặt state, reset `stateTime = 0`, tắt pulse scale khi rời Attack |
+| `updateEnemyBehavior(enemy, playerPos, bounds, dt)` | Tăng `stateTime`/`rot` rồi chạy hành vi của state hiện tại (không tự chuyển state) — dùng khi MLP quyết định |
+| `updateEnemy(...)` | Ghép 3 bước trên, giữ nguyên hành vi FSM bước 4–6 — dùng cho `--fsm` |
+
+### Log và so sánh với FSM
+
+Mỗi batch (10 Hz) in 4 dòng `[MLP]`; mỗi lần đổi trạng thái thấy rõ `| state Old -> New`:
+
+```
+[MLP] t=0.91s enemy[1]: MLP action=Patrol p=[Idle=0.375 Patrol=0.625 Chase=0.000 Attack=0.000] conf=0.625 | FSM ref=Patrol (agree) dist=1.25 stateTimeNorm=1.01 | state Idle -> Patrol
+[MLP] t=3.00s enemy[2]: MLP action=Chase p=[Idle=0.000 Patrol=0.000 Chase=1.000 Attack=0.000] conf=1.000 | FSM ref=Chase (agree) dist=0.97 stateTimeNorm=1.50 | state Patrol -> Chase
+[MLP] t=3.50s enemy[2]: MLP action=Attack p=[Idle=0.000 Patrol=0.000 Chase=0.000 Attack=1.000] conf=1.000 | FSM ref=Attack (agree) dist=0.40 stateTimeNorm=0.42 | state Chase -> Attack
+```
+
+- `t=` là `simulationTime_` lúc submit snapshot; `p=[...]` là 4 xác suất softmax; `conf` là
+  xác suất của action được chọn; `FSM ref=...` là `fsmNextState()` tại cùng thời điểm
+  (`(agree)` / `(differ)` so `argmax` với FSM); `dist` (world unit) và `stateTimeNorm` là 2
+  feature chính.
+- Fallback in `FSM-fallback action=<FSM chọn> (mlp argmax=<...>) p=[...]`, thêm `(stale snapshot)`
+  nếu state đã đổi trong lúc chờ GPU.
+- Log khởi động:
+
+```
+MLP compute pipeline created (mlp.comp: 8 -> 24 -> 16 -> 4, ReLU + softmax, 4 invocations in 1 workgroup = 4 enemies/dispatch, 684 weights = 2736 bytes in SSBO).
+MLP GPU resources created: weights 2736 bytes (684/684 non-zero, uploaded once via vkMapMemory), IO 256 bytes (4 enemies x 64 bytes), staging 256 bytes, async decision command buffer + fence.
+MLP descriptor set written (binding 0: weights SSBO 2736 bytes, binding 1: enemy IO SSBO 256 bytes).
+Timestamp query pool created (6 queries = 2 particle pairs + 2 MLP inference, 64 valid bits, timestampPeriod = 10 ns/tick).
+  enemy policy: MLP compute shader (mlp.comp): 8 -> 24 -> 16 -> 4 ReLU/softmax, 684 fixed weights (2736 bytes) in SSBO, 4 enemies per dispatch every 100 ms (10.0 Hz), async staging readback; FSM kept as reference + fallback.
+  MLP inputs/enemy: [dist/detectRadius, atan2(dy,dx)/pi, stateTime/idleDuration, playerMoving | one-hot Idle/Patrol/Chase/Attack]; weights W1[24][8] b1[24] W2[16][24] b2[16] W3[4][16] b3[4].
+```
+
+- Tổng kết khi thoát:
+
+```
+MLP summary: 10 GPU dispatches (100.0 ms period), 40 enemy decisions (4 per batch), inference avg 0.0099 ms (min 0.0083 ms, max 0.0212 ms); MLP state changes 1, FSM fallbacks 0, agreement with FSM reference 40/40 (100.0%).
+```
+
+### Kiểm chứng
+
+- `build.bat`: build sạch, **0 warning** (GCC `-Wall -Wextra`); **8** shader SPIR-V được compile
+  (thêm `mlp.comp`). Chạy lại `python tools/train_enemy_mlp.py` cho đúng 684 trọng số đã nhúng.
+- `run.bat --frames 120`: exit 0, **0** dòng `[Vulkan WARNING/ERROR]`, stderr rỗng; 10 GPU
+  dispatches, 40 enemy decisions, inference avg **0.0099 ms** (min 0.0083, max 0.0212); MLP đổi
+  trạng thái `enemy[1] Idle -> Patrol` tại `t=0.91s`, FSM fallbacks **0**, agreement
+  **40/40 (100 %)**; particle avg 0.004 ms; wall 0.990 s = **121.2 FPS** (các lần chạy khác:
+  inference avg 0.010–0.016 ms, `t=0.90–0.91 s`, 0.990–0.999 s ≈ 120–121 FPS — chênh lệch
+  trong nhiễu đo).
+- `run.bat --frames 120 --fsm`: exit 0, 0 validation; `[FSM] enemy[1]: Idle -> Patrol
+  (dist=1.25214)` đúng baseline bước 4–6; `MLP summary: disabled ...`; 0.997 s = 120.4 FPS.
+- Resize cửa sổ (ẩn, 300 frame, đổi sang 900×600): `Swapchain recreated for 884x561` 2 lần,
+  0 validation, 25 dispatches, 100 decisions, inference avg 0.0091 ms, state changes 4,
+  fallbacks 0, agreement 100/100; wall 2.514 s = 119.3 FPS — fence/staging/command buffer MLP
+  không phụ thuộc swapchain nên không cần tạo lại khi resize.
+- Visual test 3000 frame (kịch bản WASD + chụp 7 ảnh như bước 6–8): 0 validation, 250
+  dispatches, 1000 decisions, inference avg 0.0099 ms (min 0.0095, max 0.0108); **14 lần đổi
+  trạng thái** đúng chuỗi FSM (4 × `Idle -> Patrol`; enemy[2] `Patrol -> Chase -> Attack ->
+  Chase -> Patrol`; enemy[3] `Patrol -> Chase -> Attack -> Chase -> Patrol`; enemy[2]
+  `Patrol -> Chase -> Attack`), **3 `Hit:`** giống bản FSM (enemy[2], enemy[3], enemy[2]),
+  fallbacks **0**, agreement **1000/1000 (100 %)**; particle avg 0.004 ms, wall 24.998 s =
+  **120.0 FPS** (không giảm so với bước 6: 25.052 s). Ảnh chụp xác nhận hình ảnh không đổi:
+  sàn/đèn/bóng ray-traced, particle, 4 texture bindless, enemy đổi màu xám → xanh → vàng → đỏ
+  theo trạng thái do MLP chọn (ví dụ `attack`: enemy[2] đỏ nhấp nháy áp sát player;
+  `back_patrol_and_chase`: enemy[2] vàng đuổi theo player).
+- Ghi chú: các ngưỡng thời gian trong visual test lệch ±0.1 s giữa các lần chạy do lịch 10 Hz
+  và thời điểm gửi phím, nhưng chuỗi trạng thái + Hit giữ nguyên.
+
+### Ghi chú / giới hạn
+
+- MLP ở đây **bắt chước FSM** (học từ chính bảng chuyển trạng thái) chứ chưa phải policy thông
+  minh hơn: mục tiêu của bước là chứng minh pipeline inference MLP trên Vulkan compute chạy ổn
+  định, không phá các tính năng cũ, và so sánh trực tiếp với FSM. Muốn "khôn" hơn cần đổi
+  target/hàm thưởng và train lại (script numpy có thể sửa trực tiếp).
+- Trọng số **cố định** sau khi build (không online learning); đổi trọng số = train lại bằng
+  `tools/train_enemy_mlp.py`, copy 684 số vào `kMlpWeights` rồi build lại (các `static_assert`
+  kiểm tra kích thước/offset layout).
+- Quyết định chỉ cập nhật **10 lần/giây** → trạng thái có thể trễ tối đa ~0.1 s so với FSM
+  per-frame (thấy rõ ở `t=0.90–0.91 s` khi `Idle -> Patrol`). Với game hiện tại tốc độ enemy
+  0.2–0.66 unit/s nên không ảnh hưởng va chạm; có thể giảm `kMlpDecisionPeriod` xuống 0.05 s
+  nếu muốn mượt hơn.
+- Mỗi batch chỉ 1 workgroup × 4 invocation nên inference rất nhỏ (~0.01 ms GPU); chi phí chính
+  là 1 lần submit + fence mỗi 0.1 s. Chưa tách compute queue/timeline semaphore (dùng chung
+  `graphicsQueue_` như particle). Nếu nhiều enemy hơn 4 phải tăng `local_size_x`/`kMlpEnemyCount`
+  hoặc dispatch nhiều workgroup.
+- Thanh ghi/SSBO của MLP nằm ngoài descriptor set chính (set 0) nên không ảnh hưởng pipeline
+  sprite/background/particle/TLAS.
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:
@@ -1387,4 +1615,8 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 | `'rayQueryEXT' : undeclared identifier` khi compile shader RT | glslang/glslc 16.7 cần `#version 460` (không phải 450) cùng `#extension GL_EXT_ray_query : enable` và `--target-env=vulkan1.3` |
 | `'gl_RayFlagsCullBackFaceEXT' : undeclared identifier` | Hằng này thuộc `GLSL_EXT_ray_tracing`; với `GL_EXT_ray_query` dùng `gl_RayFlagsCullBackFacingTrianglesEXT` |
 | `Device does not support VK_KHR_ray_query ...` | Driver/GPU không expose RT extension hoặc feature `rayQuery`/`accelerationStructure`/`bufferDeviceAddress`; kiểm tra `vulkaninfo | findstr /i "ray_query acceleration_structure"` và cập nhật driver |
+| Log có `[MLP] ... FSM-fallback ...` | Kết quả GPU không hợp lệ (NaN, tổng xác suất lệch 1, `action != argmax`), độ tự tin `conf < 0.34`, hoặc snapshot cũ (`state` đổi trong lúc chờ GPU). FSM C++ quyết định thay; xem `p=[...] conf=...` để biết lý do. Nếu lặp lại liên tục, kiểm tra layout `kMlpWeights` / `MlpEnemyIo` có khớp `mlp.comp` không |
+| Muốn chạy lại hành vi FSM thuần (bước 4–6) | `run.bat --fsm` (hoặc `.\build\vulkan_and_game.exe --fsm`): MLP không dispatch, log `[FSM]` và `MLP summary: disabled ...` |
+| Train lại MLP / đổi kiến trúc | Sửa `tools/train_enemy_mlp.py` (kiến trúc, dữ liệu, target), chạy `python tools/train_enemy_mlp.py` → copy 684 số trong `tools/enemy_mlp_weights.txt` vào `kMlpWeights` (`src/main.cpp`, đúng thứ tự W1[24][8] neuron-major, b1[24], W2[16][24], b2[16], W3[4][16], b3[4]); nếu đổi kích thước layer phải sửa thêm hằng số + offset trong `mlp.comp` và `main.cpp` |
+| `Asset not found: shaders/mlp.comp.spv` | Build lại bằng `build.bat` để CMake compile + copy `mlp.comp.spv` cạnh exe |
 | Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |

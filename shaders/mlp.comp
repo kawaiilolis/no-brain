@@ -1,0 +1,111 @@
+#version 450
+
+// Enemy policy MLP (step 7): fully-connected 8 -> 24 -> 16 -> 4 network with
+// ReLU hidden layers and a softmax output (Idle, Patrol, Chase, Attack).
+// One invocation evaluates one enemy; local_size_x = 4 = the 4 enemies, so a
+// single workgroup (vkCmdDispatch(1, 1, 1)) computes the whole batch.
+// The CPU launches this only ~10 times per second, not every frame.
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+
+const int MLP_IN = 8;
+const int MLP_H1 = 24;
+const int MLP_H2 = 16;
+const int MLP_OUT = 4;
+const int MLP_ENEMIES = 4;
+
+// Flat float layout of the SSBO uploaded from C++ (kMlpWeightCount = 684):
+//   W1 [24][8] neuron-major, b1 [24],
+//   W2 [16][24],            b2 [16],
+//   W3 [4][16],             b3 [4].
+const int OFF_W1 = 0;
+const int OFF_B1 = OFF_W1 + MLP_H1 * MLP_IN;   // 192
+const int OFF_W2 = OFF_B1 + MLP_H1;            // 216
+const int OFF_B2 = OFF_W2 + MLP_H2 * MLP_H1;   // 600
+const int OFF_W3 = OFF_B2 + MLP_H2;            // 616
+const int OFF_B3 = OFF_W3 + MLP_OUT * MLP_H2;  // 680
+
+layout(set = 0, binding = 0) readonly buffer MlpWeights {
+    float weights[];
+};
+
+struct MlpEnemyIo {
+    vec4 inputA;  // x[0..3]: distNorm, angleNorm, stateTimeNorm, playerMoving
+    vec4 inputB;  // x[4..7]: one-hot current state (Idle, Patrol, Chase, Attack)
+    vec4 prob;    // output softmax probabilities for the 4 actions
+    int action;   // output argmax(prob), 0 = Idle, 1 = Patrol, 2 = Chase, 3 = Attack
+    int pad[3];   // pad to 64 bytes
+};
+
+layout(set = 0, binding = 1) buffer MlpIo {
+    MlpEnemyIo enemies[MLP_ENEMIES];
+};
+
+void main() {
+    const int enemyIndex = int(gl_GlobalInvocationID.x);
+    if (enemyIndex >= MLP_ENEMIES) {
+        return;
+    }
+
+    float x[MLP_IN];
+    x[0] = enemies[enemyIndex].inputA.x;
+    x[1] = enemies[enemyIndex].inputA.y;
+    x[2] = enemies[enemyIndex].inputA.z;
+    x[3] = enemies[enemyIndex].inputA.w;
+    x[4] = enemies[enemyIndex].inputB.x;
+    x[5] = enemies[enemyIndex].inputB.y;
+    x[6] = enemies[enemyIndex].inputB.z;
+    x[7] = enemies[enemyIndex].inputB.w;
+
+    // Hidden layer 1: 24 ReLU neurons.
+    float h1[MLP_H1];
+    for (int j = 0; j < MLP_H1; ++j) {
+        float acc = weights[OFF_B1 + j];
+        for (int i = 0; i < MLP_IN; ++i) {
+            acc += weights[OFF_W1 + j * MLP_IN + i] * x[i];
+        }
+        h1[j] = max(acc, 0.0);
+    }
+
+    // Hidden layer 2: 16 ReLU neurons.
+    float h2[MLP_H2];
+    for (int j = 0; j < MLP_H2; ++j) {
+        float acc = weights[OFF_B2 + j];
+        for (int i = 0; i < MLP_H1; ++i) {
+            acc += weights[OFF_W2 + j * MLP_H1 + i] * h1[i];
+        }
+        h2[j] = max(acc, 0.0);
+    }
+
+    // Output layer: 4 logits.
+    float logits[MLP_OUT];
+    float maxLogit = -1e30;
+    for (int o = 0; o < MLP_OUT; ++o) {
+        float acc = weights[OFF_B3 + o];
+        for (int i = 0; i < MLP_H2; ++i) {
+            acc += weights[OFF_W3 + o * MLP_H2 + i] * h2[i];
+        }
+        logits[o] = acc;
+        maxLogit = max(maxLogit, acc);
+    }
+
+    // Numerically stable softmax -> probabilities that sum to 1.
+    float probs[MLP_OUT];
+    float sum = 0.0;
+    for (int o = 0; o < MLP_OUT; ++o) {
+        probs[o] = exp(logits[o] - maxLogit);
+        sum += probs[o];
+    }
+
+    int best = 0;
+    float bestProb = -1.0;
+    for (int o = 0; o < MLP_OUT; ++o) {
+        probs[o] /= sum;
+        if (probs[o] > bestProb) {
+            bestProb = probs[o];
+            best = o;
+        }
+    }
+
+    enemies[enemyIndex].prob = vec4(probs[0], probs[1], probs[2], probs[3]);
+    enemies[enemyIndex].action = best;
+}

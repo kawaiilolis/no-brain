@@ -77,8 +77,20 @@ float distance(Vec2 a, Vec2 b);
 // half-diagonal (bounding circle). When `bounce` is true, velocity flips at walls.
 void keepInsideView(Entity& entity, const ViewBounds& bounds, bool rotating, bool bounce);
 
-// Advances one enemy: Idle/Patrol/Chase/Attack transitions, movement and rotation.
-// The player position and view bounds are read-only inputs; no Vulkan calls here.
+// Pure FSM transition table: returns the state the enemy should be in now
+// (distance checks first, then stateTime for Idle). Does not modify the enemy.
+EnemyState fsmNextState(const Entity& enemy, Vec2 playerPos);
+
+// Applies a state chosen by an external policy (the GPU MLP) or by the FSM.
+// Resets stateTime on a real change and stops the Attack scale pulse when leaving Attack.
+void setEnemyState(Entity& enemy, EnemyState next);
+
+// Advances stateTime/rotation and runs the movement/scale behaviour of enemy.state
+// WITHOUT doing FSM transitions. Used when the MLP owns the state decisions.
+void updateEnemyBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt);
+
+// Full FSM update (fsmNextState + setEnemyState + behaviour). Kept as the pure-C++
+// fallback path (--fsm) and as the reference policy for MLP comparisons.
 void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt);
 
 }  // namespace game

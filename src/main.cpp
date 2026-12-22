@@ -35,6 +35,11 @@
 //                                       frame; binding 3 = TLAS; sprite.frag + background.frag
 //                                       cast 1 ray/pixel toward an orbiting point light for
 //                                       2D lighting + ray-traced shadows
+//   * enemy MLP (compute shader)     -> mlp.comp: 8 -> 24 -> 16 -> 4 MLP (ReLU + softmax) in
+//                                       a Vulkan compute shader, one invocation per enemy;
+//                                       weights fixed in C++ -> SSBO; launched ~10 Hz, async
+//                                       fence + staging readback; argmax drives enemy state,
+//                                       C++ FSM stays as reference + fallback (--fsm)
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -57,6 +62,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -72,10 +78,13 @@ using game::Entity;
 using game::EnemyState;
 using game::EntityKind;
 using game::enemyStateName;
+using game::fsmNextState;
 using game::keepInsideView;
 using game::makeAABB;
 using game::overlaps;
+using game::setEnemyState;
 using game::updateEnemy;
+using game::updateEnemyBehavior;
 using game::Vec2;
 using game::ViewBounds;
 
@@ -121,6 +130,27 @@ constexpr float kLightOrbitSpeed = 0.55f;    // radians / second
 constexpr float kLightOrbitRadiusX = 1.38f;
 constexpr float kLightOrbitRadiusY = 0.66f;
 constexpr float kLightIntensity = 1.0f;
+
+// Enemy policy MLP (step 7): 8 inputs -> 24 ReLU -> 16 ReLU -> 4 softmax
+// (Idle, Patrol, Chase, Attack), 684 floats = 2736 bytes. Evaluated by
+// mlp.comp in one workgroup of 4 invocations (one per enemy) at 10 Hz; the
+// CPU reads the 4 probability vectors back through a staging buffer and logs
+// them against the C++ FSM reference. FSM stays as fallback (--fsm or invalid
+// GPU result). Weights were trained offline with tools/train_enemy_mlp.py on
+// the FSM transition table and are embedded here as fixed constants.
+constexpr uint32_t kMlpEnemyCount = kMaxAttackSources;  // 4 enemies = entities_[1..4]
+constexpr uint32_t kMlpInputCount = 8;
+constexpr uint32_t kMlpHidden1 = 24;
+constexpr uint32_t kMlpHidden2 = 16;
+constexpr uint32_t kMlpOutputCount = 4;  // Idle, Patrol, Chase, Attack (same order as EnemyState)
+constexpr uint32_t kMlpWeightCount =
+    kMlpHidden1 * kMlpInputCount + kMlpHidden1 +
+    kMlpHidden2 * kMlpHidden1 + kMlpHidden2 +
+    kMlpOutputCount * kMlpHidden2 + kMlpOutputCount;
+constexpr float kMlpDecisionPeriod = 0.1f;      // ~10 Hz decision rate (seconds)
+constexpr float kMlpFallbackConfidence = 0.34f; // below this the FSM fallback decides
+constexpr uint32_t kMlpTimestampBase = kMaxFramesInFlight * 2;
+static_assert(sizeof(EnemyState) == sizeof(int32_t), "EnemyState must be int-sized (MLP output)");
 
 // Gameplay / camera constants (world units at z = 0).
 constexpr float kPlayerSpeed = 1.25f;      // world units per second
@@ -461,6 +491,164 @@ static_assert(alignof(ComputePushConstants) == 16, "Compute push constants must 
 static_assert(offsetof(ComputePushConstants, bounds) == 16, "bounds must be at offset 16");
 static_assert(offsetof(ComputePushConstants, attacks) == 32, "attacks must be at offset 32");
 
+// Enemy MLP (step 7) per-enemy input/output slot (std430, 64 bytes, 16-byte
+// aligned). CPU writes inputA/inputB, mlp.comp writes prob/action, then the
+// whole array is copied to a host-visible staging buffer for readback.
+struct alignas(16) MlpEnemyIo {
+    Vec4 inputA;          // offset 0:  x[0..3] = distNorm, angleNorm, stateTimeNorm, playerMoving
+    Vec4 inputB;          // offset 16: x[4..7] = one-hot current enemy state
+    Vec4 prob;            // offset 32: softmax probabilities (Idle, Patrol, Chase, Attack)
+    int32_t action;       // offset 48: argmax(prob), 0..3
+    int32_t pad[3];       // offset 52: pad to 64 bytes
+};
+static_assert(sizeof(MlpEnemyIo) == 64, "MlpEnemyIo must match the std430 layout (64 bytes)");
+static_assert(offsetof(MlpEnemyIo, prob) == 32, "MlpEnemyIo::prob must be at offset 32");
+static_assert(offsetof(MlpEnemyIo, action) == 48, "MlpEnemyIo::action must be at offset 48");
+
+// Flat weight layout matching shaders/mlp.comp (neuron-major rows):
+// W1[24][8], b1[24], W2[16][24], b2[16], W3[4][16], b3[4].
+constexpr uint32_t kMlpOffW1 = 0;
+constexpr uint32_t kMlpOffB1 = kMlpOffW1 + kMlpHidden1 * kMlpInputCount;    // 192
+constexpr uint32_t kMlpOffW2 = kMlpOffB1 + kMlpHidden1;                     // 216
+constexpr uint32_t kMlpOffB2 = kMlpOffW2 + kMlpHidden2 * kMlpHidden1;       // 600
+constexpr uint32_t kMlpOffW3 = kMlpOffB2 + kMlpHidden2;                     // 616
+constexpr uint32_t kMlpOffB3 = kMlpOffW3 + kMlpOutputCount * kMlpHidden2;   // 680
+static_assert(kMlpOffB3 + kMlpOutputCount == kMlpWeightCount, "MLP weight offsets must add up");
+static_assert(kMlpOffW1 == 0 && kMlpOffB1 == 192 && kMlpOffW2 == 216 &&
+                  kMlpOffB2 == 600 && kMlpOffW3 == 616 && kMlpOffB3 == 680,
+              "MLP weight offsets must match the constants in shaders/mlp.comp");
+
+constexpr std::array<float, kMlpWeightCount> kMlpWeights = {{
+    1.118874f, -0.04359234f, -0.002475405f, 1.621794f, 0.09341744f, -0.06293289f,
+    -0.3960939f, -0.1033313f, 0.1866526f, 0.04508718f, -0.7863182f, 0.003877343f,
+    1.071158f, 0.6533014f, 0.708267f, 1.073825f, -0.9370079f, -0.01001357f,
+    -0.097571f, 0.6569617f, -0.157927f, 0.5514754f, 0.5605874f, 0.5880027f,
+    -0.1690039f, 1.20355e-05f, -0.2055788f, -1.566867f, 0.438969f, 1.105135f,
+    0.3232739f, 0.8469382f, -0.6918922f, -0.009863327f, -0.01518193f, -0.08839243f,
+    1.205311f, 0.3774665f, -0.7018158f, 0.6119213f, -1.529352f, -0.0397564f,
+    0.06166552f, 0.5321922f, 0.5787788f, 0.9891739f, 0.773315f, 0.621148f,
+    -1.224599f, 0.01173363f, 0.01247803f, -0.2352398f, 0.8350873f, 0.04920773f,
+    -1.008448f, 0.8544795f, -0.4793387f, 0.6395676f, -0.7365381f, -0.7026831f,
+    0.1436198f, -0.365983f, -0.08573278f, -0.2401424f, 0.8415067f, 0.05227944f,
+    -0.0005556496f, 0.3317277f, 1.13312f, 0.3963249f, -0.1461067f, -0.7032823f,
+    -0.8344644f, 1.310581f, -0.3384151f, -0.4503132f, -0.07100292f, -0.1129031f,
+    0.03126969f, 0.3681817f, -1.462297f, 0.004743697f, -0.03883757f, 1.477219f,
+    -0.1246272f, -0.1175971f, -0.120624f, -0.06054798f, 0.7222811f, -0.6758102f,
+    0.1751983f, 0.3261338f, 0.04410917f, 0.08442416f, 0.02808744f, -0.2432456f,
+    1.255985f, -0.002465066f, -0.07434008f, -0.09931133f, -2.825635f, 0.02151159f,
+    -0.02260366f, 0.09104334f, -0.717601f, 0.0008029323f, 0.01351199f, -0.3146868f,
+    0.1797743f, 0.6622479f, 0.8895094f, 0.2803677f, -0.9871431f, 0.09320477f,
+    1.349708f, -0.08048817f, 0.2608193f, 0.9300037f, 1.082065f, 0.2435559f,
+    1.075986f, 0.09919626f, 1.218447f, 0.2334274f, -0.5807734f, 0.1560451f,
+    -0.6839254f, 0.3504998f, 2.537785f, 0.2055952f, 0.3084969f, -0.8591653f,
+    -0.109578f, 0.4740341f, 0.152771f, 0.4161773f, -0.6875777f, 0.03831333f,
+    1.048986f, 0.3102521f, 0.09570425f, 1.102885f, -0.08644571f, 1.209673f,
+    1.106817f, -0.01281459f, -0.1668389f, 1.362827f, -1.352413f, -0.001373494f,
+    0.3685303f, 0.3954187f, -0.09866076f, -0.1820015f, 1.230272f, 0.614868f,
+    -0.2738865f, -0.3905981f, -0.5548645f, -0.1094959f, -0.1397326f, -0.2373174f,
+    0.7869091f, 0.09140573f, -0.8157309f, 0.3756077f, 1.50112f, 0.7877027f,
+    2.036331f, 0.01424593f, 0.9318355f, 0.2197652f, -0.9778651f, -0.3996345f,
+    -0.2239835f, -1.080214f, 0.8263639f, -0.08000051f, -0.4583626f, 0.8923025f,
+    1.681665f, 0.07519157f, 0.07936965f, 0.1526565f, -0.7010411f, 0.003951702f,
+    -0.02920336f, 1.038334f, 1.032688f, 0.4647677f, -0.5797159f, 0.140238f,
+    0.1008404f, 0.7068499f, 0.6299317f, 0.5544099f, 0.5595198f, 0.9820047f,
+    0.646282f, -0.2897299f, -0.02113557f, 0.0613471f, 0.1980752f, -0.2038278f,
+    -0.2445847f, 0.5508631f, 0.9028765f, -0.08992132f, -0.1307356f, 0.5827878f,
+    -0.02457311f, -0.3495705f, 0.6237095f, -0.09320213f, 0.3794666f, 0.3185051f,
+    0.9962783f, 0.2912919f, -0.07323539f, 0.02493587f, 0.1585169f, -0.5451256f,
+    -1.575975f, 0.4411132f, 0.9919365f, 0.1361411f, -1.706489f, 0.3980858f,
+    1.458376f, -0.7221581f, -0.526047f, 0.8427081f, 1.203743f, -0.2912915f,
+    0.9752903f, 0.3884569f, 0.4739475f, 1.248315f, 0.6593627f, -0.2339809f,
+    0.3268571f, 0.9084445f, 0.4420554f, 0.308956f, 0.3333559f, -0.1522946f,
+    0.8531968f, 0.9652359f, 0.1516733f, 0.149568f, 1.079313f, 0.2763825f,
+    -0.08897708f, 0.499758f, 0.1255311f, -0.1498271f, 0.3750501f, -0.2022493f,
+    0.1589846f, -0.1587281f, -0.1898757f, -0.2108542f, 0.5596318f, 0.504689f,
+    0.1930299f, -0.01066008f, 0.1493963f, 0.02737271f, -0.3878464f, 0.1574145f,
+    -0.3561511f, -0.05261777f, -0.2863606f, -0.2023869f, -0.3150613f, -0.1133932f,
+    -0.6281883f, -0.02499147f, -0.08712997f, -0.4791699f, 0.119873f, -0.3884997f,
+    -0.4087618f, -0.2686202f, -0.2404174f, -0.01664181f, 0.2595232f, 0.001765058f,
+    -0.05147065f, -0.1653575f, 0.8274797f, 0.7763298f, 0.9290003f, 2.096639f,
+    2.381052f, 0.3570758f, 0.5594303f, 0.244223f, 2.459885f, -0.09421392f,
+    -0.5493935f, 1.465591f, 1.194011f, -0.004382208f, -0.1583814f, 1.06252f,
+    -0.2431607f, -0.3212656f, 0.9971436f, -0.3503437f, 0.1024835f, 0.7609488f,
+    0.03823148f, -0.235419f, 0.7511984f, 0.3561234f, -0.146161f, 0.8392123f,
+    0.4371798f, 0.2354138f, -0.4367833f, 0.1666216f, 1.043507f, -0.02096569f,
+    -0.369001f, 0.7861293f, 0.529066f, -0.03277594f, -0.1609584f, -0.2358331f,
+    -0.3730351f, 0.06079252f, -0.1924374f, -0.8316002f, -0.426912f, 0.455981f,
+    -0.6765825f, -0.2101151f, 0.5641519f, 0.03822114f, 0.1679499f, 0.8247542f,
+    0.8230051f, 0.06286663f, -0.1465122f, 0.1492019f, 0.6657137f, -0.1211075f,
+    -0.4059736f, 0.7458135f, 0.6427903f, -0.5762858f, -0.6256002f, 0.3741984f,
+    -0.1643285f, 0.2725386f, -0.1330716f, -0.6637827f, -0.1373428f, 0.2122265f,
+    1.085702f, 0.04254686f, -0.5459904f, 0.165843f, 0.004345842f, -0.9011909f,
+    -0.3079415f, 0.3905504f, -0.1216001f, 0.05380225f, -0.1850767f, 0.07990269f,
+    0.9325884f, -0.5920469f, -0.00336908f, 0.6955425f, 1.028297f, 0.2798146f,
+    0.4092626f, 0.5045411f, 0.7524799f, 0.8300884f, 0.4254339f, 0.2794422f,
+    -0.8162035f, 0.3717748f, 1.268518f, 0.3190244f, 0.3819905f, 1.097237f,
+    1.02142f, 0.3641654f, -0.1234886f, 0.3313107f, 0.6085963f, -0.33476f,
+    -0.7398326f, 1.581938f, 1.009406f, 0.3461847f, -0.8826605f, 0.7465677f,
+    -0.1288998f, 0.2070534f, 0.8112915f, -0.5696607f, -0.3444275f, 0.5575563f,
+    0.1230338f, 1.355825f, 0.6552081f, 0.6351376f, 0.5414622f, 1.167852f,
+    0.8592564f, -0.004249635f, 0.1215244f, 0.3962983f, 1.470612f, -0.09077861f,
+    -0.7554086f, 1.015704f, 0.1110632f, -0.4282122f, 0.0539688f, -0.03681369f,
+    0.1805931f, -0.3878627f, 0.3653635f, -0.5379564f, 0.6220715f, 0.3611391f,
+    1.148778f, 0.08433f, -1.325964f, -0.4190465f, -0.6520558f, -1.346408f,
+    -1.26862f, -0.1931063f, 0.2072752f, 0.4386683f, -1.50785f, 0.9617479f,
+    1.011116f, -1.030424f, -0.4159265f, 0.3495233f, 1.25091f, 0.09257374f,
+    0.5398658f, -0.2106572f, -0.06117568f, 1.122388f, 0.5934338f, 0.1432652f,
+    0.1166356f, 0.04013675f, 1.231979f, 0.7964475f, 0.5533564f, 1.242769f,
+    1.143846f, 0.229604f, -0.3972995f, 0.06071511f, 2.222006f, -0.5212013f,
+    -0.6645829f, 1.831986f, 0.8531341f, 0.02892514f, -0.635492f, 0.7822839f,
+    -0.5142163f, 0.4127595f, 0.6548891f, -0.6899463f, -0.339345f, 0.0269642f,
+    -0.5189159f, 0.5091655f, 1.648231f, 0.8191523f, 1.23708f, 1.431404f,
+    1.46642f, 0.1004545f, -0.4348f, 0.02493699f, 2.561972f, -0.2068175f,
+    -0.2969397f, 1.270726f, 1.154605f, -0.6046822f, -0.5430828f, 0.4049854f,
+    -0.4604673f, -0.06105866f, 0.4273381f, -1.014578f, 0.1648519f, 0.8446974f,
+    -0.2976101f, 0.05077815f, 0.5955874f, 0.08737338f, 0.5982592f, 0.9485454f,
+    0.3785367f, -0.4198397f, -0.1531849f, 0.2475235f, 0.6194576f, -0.1870408f,
+    -1.902724f, 0.8695672f, 0.7322682f, -0.2363324f, -0.8225699f, 0.2608339f,
+    -0.451781f, -0.07487168f, 0.2236183f, -1.076593f, -0.5454048f, 0.1904572f,
+    -0.08778958f, 0.6933376f, 0.7913959f, 0.4190256f, 0.8189461f, 1.027298f,
+    0.8460288f, 0.2805827f, 0.01364767f, -0.02127466f, 0.7836489f, -0.04419234f,
+    -1.296517f, 0.8400664f, 1.02305f, -0.3908589f, -1.015516f, 0.4300946f,
+    0.314031f, -0.0698547f, -0.2204531f, -0.4598957f, -0.07120526f, 0.6295037f,
+    -0.1517908f, -1.039853f, -0.04261089f, -0.3035728f, -0.8033443f, -0.6007288f,
+    -0.6585596f, -0.4017102f, -0.5454632f, 0.2397737f, -0.5992873f, -0.05534123f,
+    1.153989f, 0.1164289f, 0.7890032f, 0.6850515f, 0.4272478f, 1.30018f,
+    0.7453138f, 0.7532466f, 0.9477752f, 0.5144438f, -1.04485f, -0.1881505f,
+    -0.1620572f, -1.341742f, -0.2753339f, -0.8559998f, -0.631307f, 0.4926699f,
+    -0.2938271f, -0.04071768f, -0.125273f, 0.04119773f, -0.03964565f, -0.1607225f,
+    0.5571015f, -0.3483556f, 0.8083976f, 0.7942279f, 0.2702808f, 0.8634428f,
+    -0.1558102f, 0.9786136f, 0.6556652f, 0.3491981f, -0.5673253f, -0.5332527f,
+    0.1503813f, 0.1764471f, -0.1129534f, 0.6025797f, -0.04296265f, -0.01448639f,
+    0.2570021f, 0.5524177f, 0.3530513f, 0.05781898f, 0.5638568f, 0.6635429f,
+    0.1503879f, 0.2857164f, -0.03306394f, -0.292821f, 0.9615032f, 0.3580292f,
+    -0.3184894f, -1.828297f, -0.09326292f, -0.07649801f, 0.2641519f, -0.9871129f,
+    0.7958302f, 1.123216f, -2.515903f, -5.560469f, 0.04914692f, -4.270568f,
+    -5.018439f, -4.603852f, 0.7253764f, -0.2572491f, 0.1579074f, -0.3308599f,
+    -0.2664218f, -0.1216952f, 0.74339f, -3.476333f, -1.699334f, 0.9853659f,
+    -2.764382f, -4.917039f, -1.078999f, -3.909542f, 0.6613557f, 0.5449034f,
+    -0.4678624f, 0.6295258f, -0.2628882f, 0.6166108f, -1.705366f, -4.874451f,
+    0.2215712f, 0.05490853f, 1.281605f, -0.1719723f, 1.088465f, 0.9044042f,
+    -4.686161f, -0.8754982f, 0.4438395f, 0.03538424f, -1.996311f, -0.2161887f,
+    0.1441462f, 0.4885876f, 1.506392f, 3.415499f, -1.042106f, 1.760946f,
+    0.5385038f, -1.662585f, 1.365599f, 1.512098f, 5.178636f, 1.297299f,
+    -0.3397751f, 0.451668f, -0.02531784f, -0.008969772f, 0.4461838f, -0.3293843f,
+}};
+
+// One enemy's MLP decision with the CPU-side context used for logging and for
+// comparing against the C++ FSM reference.
+struct MlpDecision {
+    EnemyState stateBefore = EnemyState::Idle;     // state when the GPU job was submitted
+    EnemyState fsmSuggestion = EnemyState::Idle;   // what the C++ FSM would choose now
+    EnemyState mlpAction = EnemyState::Idle;       // GPU argmax(prob)
+    Vec4 prob{0.0f, 0.0f, 0.0f, 0.0f};             // GPU softmax probabilities
+    float dist = 0.0f;                             // world distance at submission
+    float stateTimeNorm = 0.0f;                    // stateTime / idleDuration at submission
+    float simTime = 0.0f;                          // simulationTime_ at submission
+    float confidence = 0.0f;                       // prob[mlpAction]
+    bool valid = false;                            // passes sanity checks + confidence threshold
+};
+
 // Ray tracing geometry: one BLAS = unit box [-0.5, 0.5]^3 made of 6 faces x 4
 // vertices (24 vertices, 12 triangles). Winding is counter-clockwise when viewed
 // from outside, so the geometric normal cross(b - a, c - a) points outward; a
@@ -609,7 +797,8 @@ struct SwapchainSupportDetails {
 
 class VulkanApp {
 public:
-    explicit VulkanApp(int maxFrames) : maxFrames_(maxFrames) {}
+    explicit VulkanApp(int maxFrames, bool mlpEnabled)
+        : maxFrames_(maxFrames), mlpEnabled_(mlpEnabled) {}
 
     void run() {
         try {
@@ -666,6 +855,7 @@ private:
         createBackgroundPipeline();  // ray-traced floor, depends on renderPass_ + layout
         createParticlePipeline();    // depends on renderPass_ + descriptorSetLayout_
         createComputePipeline();     // depends on descriptorSetLayout_
+        createMlpPipeline();         // enemy policy MLP compute pipeline (own layout: weights + IO)
         createFramebuffers();
         createCommandPool();
         createRayTracingAccelerationStructures();  // BLAS + 2 TLAS slots (uses commandPool_)
@@ -675,8 +865,10 @@ private:
         createIndexBuffer();
         createUniformBuffers();
         createParticleBuffer();    // SSBO must exist before createDescriptorSets()
+        createMlpResources();      // weights + IO + staging buffers, upload weights, decision cmd/fence
         createDescriptorPool();
         createDescriptorSets();
+        createMlpDescriptorSet();
         createTimestampQueryPool();
         createCommandBuffers();
         createSyncObjects();
@@ -1884,6 +2076,57 @@ private:
                   << "-byte push constants, same graphics+compute queue family).\n";
     }
 
+    // Step 7 (enemy MLP): compute pipeline for mlp.comp. Own descriptor set
+    // layout (binding 0 = weights SSBO, binding 1 = IO SSBO for the 4 enemies),
+    // no push constants, no graphics state. Dispatched only ~10 times per second.
+    void createMlpPipeline() {
+        const std::filesystem::path compPath = findAsset("shaders/mlp.comp.spv");
+        std::cout << "Loading MLP compute shader:\n  " << compPath.string() << "\n";
+
+        VkShaderModule compModule = createShaderModule(readFile(compPath));
+
+        const VkDescriptorSetLayoutBinding bindings[] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo setLayoutInfo{};
+        setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        setLayoutInfo.bindingCount = static_cast<uint32_t>(std::size(bindings));
+        setLayoutInfo.pBindings = bindings;
+        check(vkCreateDescriptorSetLayout(device_, &setLayoutInfo, nullptr,
+                                          &mlpDescriptorSetLayout_),
+              "vkCreateDescriptorSetLayout(mlp)");
+
+        VkPipelineLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layoutInfo.setLayoutCount = 1;
+        layoutInfo.pSetLayouts = &mlpDescriptorSetLayout_;
+        check(vkCreatePipelineLayout(device_, &layoutInfo, nullptr, &mlpPipelineLayout_),
+              "vkCreatePipelineLayout(mlp)");
+
+        VkPipelineShaderStageCreateInfo stage{};
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = compModule;
+        stage.pName = "main";
+
+        VkComputePipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        pipelineInfo.stage = stage;
+        pipelineInfo.layout = mlpPipelineLayout_;
+        pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
+                                       &mlpPipeline_),
+              "vkCreateComputePipelines(mlp)");
+
+        vkDestroyShaderModule(device_, compModule, nullptr);
+        std::cout << "MLP compute pipeline created (mlp.comp: " << kMlpInputCount << " -> "
+                  << kMlpHidden1 << " -> " << kMlpHidden2 << " -> " << kMlpOutputCount
+                  << ", ReLU + softmax, " << kMlpEnemyCount
+                  << " invocations in 1 workgroup = 4 enemies/dispatch, " << kMlpWeightCount
+                  << " weights = " << kMlpWeightCount * sizeof(float) << " bytes in SSBO).\n";
+    }
+
     // Step 7 (continued): one framebuffer per swapchain image.
     void createFramebuffers() {
         swapchainFramebuffers_.resize(swapchainImageViews_.size());
@@ -2367,8 +2610,97 @@ private:
                   << "; initial upload " << size << " bytes via vkMapMemory.\n";
     }
 
-    // GPU timestamps for the compute dispatch: 2 timestamps per frame in flight
-    // (written at the start and at the end of the compute shader stage).
+    // ---------------------------------------------------------------- enemy MLP (compute policy, step 7)
+
+    // Step 7: allocate the three tiny MLP buffers and upload the fixed weights:
+    //   weights SSBO (read-only, binding 0): 684 floats = 2736 bytes, uploaded once
+    //   IO SSBO (binding 1, read/write): 4 enemies x 64 bytes = 256 bytes
+    //   staging buffer: 256 bytes, destination of the GPU -> CPU readback copy
+    // All three prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR on the
+    // RX 7600) and fall back to plain host-visible memory. Also allocates the
+    // dedicated one-time command buffer and fence used by the async 10 Hz job.
+    void createMlpResources() {
+        auto createMapped = [this](VkDeviceSize size, VkBufferUsageFlags usage,
+                                   VkBuffer& buffer, VkDeviceMemory& memory, void** mapped,
+                                   const char* label) {
+            VkBufferCreateInfo bufferInfo{};
+            bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bufferInfo.size = size;
+            bufferInfo.usage = usage;
+            bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            check(vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer), "vkCreateBuffer(mlp)");
+
+            VkMemoryRequirements requirements{};
+            vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+
+            VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            std::optional<uint32_t> memoryType =
+                tryFindMemoryType(requirements.memoryTypeBits, flags);
+            if (!memoryType.has_value()) {
+                flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                memoryType = tryFindMemoryType(requirements.memoryTypeBits, flags);
+            }
+            if (!memoryType.has_value()) {
+                throw std::runtime_error(std::string("No HOST_VISIBLE memory type for ") + label);
+            }
+
+            VkMemoryAllocateInfo allocInfo{};
+            allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            allocInfo.allocationSize = requirements.size;
+            allocInfo.memoryTypeIndex = *memoryType;
+            check(vkAllocateMemory(device_, &allocInfo, nullptr, &memory), "vkAllocateMemory(mlp)");
+            check(vkBindBufferMemory(device_, buffer, memory, 0), "vkBindBufferMemory(mlp)");
+            check(vkMapMemory(device_, memory, 0, size, 0, mapped), "vkMapMemory(mlp)");
+        };
+
+        const VkDeviceSize weightBytes = sizeof(float) * kMlpWeightCount;
+        const VkDeviceSize ioBytes = sizeof(MlpEnemyIo) * kMlpEnemyCount;
+
+        void* weightsMapped = nullptr;
+        createMapped(weightBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, mlpWeightsBuffer_,
+                     mlpWeightsMemory_, &weightsMapped, "MLP weights SSBO");
+        std::memcpy(weightsMapped, kMlpWeights.data(), static_cast<size_t>(weightBytes));
+        vkUnmapMemory(device_, mlpWeightsMemory_);
+
+        createMapped(ioBytes,
+                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                     mlpIoBuffer_, mlpIoMemory_, &mlpIoMapped_, "MLP IO SSBO");
+        std::memset(mlpIoMapped_, 0, static_cast<size_t>(ioBytes));
+
+        createMapped(ioBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, mlpStagingBuffer_,
+                     mlpStagingMemory_, &mlpStagingMapped_, "MLP staging buffer");
+        std::memset(mlpStagingMapped_, 0, static_cast<size_t>(ioBytes));
+
+        VkCommandBufferAllocateInfo cmdInfo{};
+        cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cmdInfo.commandPool = commandPool_;
+        cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cmdInfo.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(device_, &cmdInfo, &mlpCommandBuffer_),
+              "vkAllocateCommandBuffers(mlp)");
+
+        VkFenceCreateInfo fenceInfo{};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;  // starts unsignaled
+        check(vkCreateFence(device_, &fenceInfo, nullptr, &mlpFence_), "vkCreateFence(mlp)");
+
+        // Count non-zero weights just for the log (sanity check of the embedded table).
+        const uint32_t nonZeroWeights = static_cast<uint32_t>(
+            std::count_if(kMlpWeights.begin(), kMlpWeights.end(),
+                          [](float w) { return w != 0.0f; }));
+        std::cout << "MLP GPU resources created: weights " << weightBytes << " bytes ("
+                  << nonZeroWeights << "/" << kMlpWeightCount
+                  << " non-zero, uploaded once via vkMapMemory), IO " << ioBytes << " bytes ("
+                  << kMlpEnemyCount << " enemies x " << sizeof(MlpEnemyIo)
+                  << " bytes), staging " << ioBytes
+                  << " bytes, async decision command buffer + fence.\n";
+    }
+
+    // GPU timestamps for the compute dispatches: 2 timestamps per frame in flight
+    // for the particle dispatch (recorded every frame) + 2 timestamps for the MLP
+    // inference dispatch (recorded only on ~10 Hz decision ticks).
     void createTimestampQueryPool() {
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(physicalDevice_, &properties);
@@ -2391,12 +2723,14 @@ private:
         VkQueryPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        poolInfo.queryCount = static_cast<uint32_t>(kMaxFramesInFlight) * 2;
+        // kMaxFramesInFlight particle pairs + 2 MLP inference queries.
+        poolInfo.queryCount = kMlpTimestampBase + 2;
         check(vkCreateQueryPool(device_, &poolInfo, nullptr, &timestampQueryPool_),
               "vkCreateQueryPool");
-        std::cout << "Timestamp query pool created (" << kMaxFramesInFlight * 2
-                  << " queries, " << validBits << " valid bits, timestampPeriod = "
-                  << timestampPeriodNs_ << " ns/tick).\n";
+        std::cout << "Timestamp query pool created (" << (kMlpTimestampBase + 2)
+                  << " queries = " << kMaxFramesInFlight << " particle pairs + 2 MLP inference, "
+                  << validBits << " valid bits, timestampPeriod = " << timestampPeriodNs_
+                  << " ns/tick).\n";
     }
 
     // Reads the two timestamps written around the compute dispatch of the frame that
@@ -2434,6 +2768,274 @@ private:
                       << std::defaultfloat << std::setprecision(6) << "\n";
         }
         slotFrameNumber_[slot] = 0;
+    }
+
+    // Step 7 (enemy MLP): the GPU job finished (fence signaled). Read the MLP
+    // inference timestamps, copy the 4 probability rows from staging, validate
+    // them and stash them in mlpReady_ for applyMlpDecisions().
+    void collectMlpResult() {
+        mlpJobPending_ = false;
+
+        if (timestampQueryPool_ != VK_NULL_HANDLE) {
+            uint64_t timestamps[2] = {0, 0};
+            const VkResult result = vkGetQueryPoolResults(
+                device_, timestampQueryPool_, kMlpTimestampBase, 2, sizeof(timestamps),
+                timestamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (result == VK_SUCCESS) {
+                const double ms = static_cast<double>(timestamps[1] - timestamps[0]) *
+                                  timestampPeriodNs_ / 1'000'000.0;
+                if (mlpGpuSamples_ == 0) {
+                    mlpGpuMsMin_ = ms;
+                    mlpGpuMsMax_ = ms;
+                } else {
+                    mlpGpuMsMin_ = std::min(mlpGpuMsMin_, ms);
+                    mlpGpuMsMax_ = std::max(mlpGpuMsMax_, ms);
+                }
+                mlpGpuMsSum_ += ms;
+                ++mlpGpuSamples_;
+            }
+        }
+
+        const auto* rows = static_cast<const MlpEnemyIo*>(mlpStagingMapped_);
+        for (uint32_t e = 0; e < kMlpEnemyCount; ++e) {
+            MlpDecision decision = mlpInFlight_[e];
+            const MlpEnemyIo& row = rows[e];
+
+            float probs[kMlpOutputCount] = {row.prob.r, row.prob.g, row.prob.b, row.prob.a};
+            bool valid = true;
+            float sum = 0.0f;
+            float best = -1.0f;
+            uint32_t argmax = 0;
+            for (uint32_t o = 0; o < kMlpOutputCount; ++o) {
+                if (!std::isfinite(probs[o]) || probs[o] < -0.001f || probs[o] > 1.001f) {
+                    valid = false;
+                }
+                sum += probs[o];
+                if (probs[o] > best) {
+                    best = probs[o];
+                    argmax = o;
+                }
+            }
+            if (!std::isfinite(sum) || std::fabs(sum - 1.0f) > 0.01f) {
+                valid = false;
+            }
+            const int32_t action = row.action;
+            if (action < 0 || action >= static_cast<int32_t>(kMlpOutputCount) ||
+                static_cast<uint32_t>(action) != argmax) {
+                valid = false;
+            }
+
+            decision.prob = {probs[0], probs[1], probs[2], probs[3]};
+            decision.mlpAction = valid ? static_cast<EnemyState>(action)
+                                       : decision.fsmSuggestion;
+            decision.confidence = valid ? probs[argmax] : 0.0f;
+            if (valid && decision.confidence < kMlpFallbackConfidence) {
+                valid = false;  // too uncertain: let the FSM fallback decide this tick
+            }
+            decision.valid = valid;
+            mlpReady_[e] = decision;
+
+            ++mlpDecisionsEvaluated_;
+            if (decision.valid && decision.mlpAction == decision.fsmSuggestion) {
+                ++mlpAgreements_;
+            }
+        }
+        mlpResultReady_ = true;
+    }
+
+    // Non-blocking poll, called once per frame before updateGame(). If the MLP
+    // fence signaled, the 256-byte staging readback is copied into mlpReady_;
+    // updateGame() then applies it. Never stalls the frame.
+    void pollMlpResult() {
+        if (!mlpJobPending_) {
+            return;
+        }
+        const VkResult status = vkGetFenceStatus(device_, mlpFence_);
+        if (status == VK_SUCCESS) {
+            collectMlpResult();
+        } else if (status != VK_NOT_READY) {
+            check(status, "vkGetFenceStatus(mlp)");
+        }
+    }
+
+    // Accumulates frame dt and launches one MLP decision batch every ~0.1 s
+    // (~10 Hz, independent of the frame rate). Called after updateGame().
+    void submitMlpDecisionIfDue(float dt) {
+        if (!mlpEnabled_) {
+            return;
+        }
+        mlpDecisionAccumulator_ += dt;
+        if (mlpDecisionAccumulator_ < kMlpDecisionPeriod) {
+            return;
+        }
+        mlpDecisionAccumulator_ -= kMlpDecisionPeriod;
+        if (mlpDecisionAccumulator_ > kMlpDecisionPeriod) {
+            mlpDecisionAccumulator_ = kMlpDecisionPeriod;  // clamp after a long stall
+        }
+        submitMlpDecision();
+    }
+
+    // Build the 4 feature vectors from the current game state, record the
+    // one-workgroup MLP dispatch + GPU->staging copy into a dedicated command
+    // buffer and submit it asynchronously against mlpFence_ (no wait here).
+    void submitMlpDecision() {
+        // At most one MLP job is in flight. If the previous one was not collected
+        // yet (GPU slower than the 0.1 s period), finish and keep its result now
+        // instead of overwriting the IO buffer it is still reading.
+        if (mlpJobPending_) {
+            check(vkWaitForFences(device_, 1, &mlpFence_, VK_TRUE, UINT64_MAX),
+                  "vkWaitForFences(mlp)");
+            collectMlpResult();
+        }
+
+        const Entity& player = entities_[0];
+        auto* io = static_cast<MlpEnemyIo*>(mlpIoMapped_);
+        for (uint32_t e = 0; e < kMlpEnemyCount; ++e) {
+            const Entity& enemy = entities_[1 + e];
+            const float dx = player.pos.x - enemy.pos.x;
+            const float dy = player.pos.y - enemy.pos.y;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float distNorm =
+                std::clamp(dist / std::max(enemy.detectRadius, 0.001f), 0.0f, 3.0f);
+            const float angleNorm = std::clamp(std::atan2(dy, dx) / kPi, -1.0f, 1.0f);
+            const float stateTimeNorm =
+                std::clamp(enemy.stateTime / std::max(enemy.idleDuration, 0.001f), 0.0f, 2.0f);
+            const float moving = playerMoving_ ? 1.0f : 0.0f;
+
+            MlpDecision decision;
+            decision.stateBefore = enemy.state;
+            decision.fsmSuggestion = fsmNextState(enemy, player.pos);
+            decision.dist = dist;
+            decision.stateTimeNorm = stateTimeNorm;
+            decision.simTime = simulationTime_;
+            mlpInFlight_[e] = decision;
+
+            // Input features (must match the layout documented in mlp.comp):
+            //   A = (dist / detectRadius, atan2 / pi, stateTime / idleDuration, player moving)
+            //   B = one-hot current state (Idle, Patrol, Chase, Attack)
+            io[e].inputA = {distNorm, angleNorm, stateTimeNorm, moving};
+            io[e].inputB = {
+                enemy.state == EnemyState::Idle ? 1.0f : 0.0f,
+                enemy.state == EnemyState::Patrol ? 1.0f : 0.0f,
+                enemy.state == EnemyState::Chase ? 1.0f : 0.0f,
+                enemy.state == EnemyState::Attack ? 1.0f : 0.0f,
+            };
+            io[e].prob = {0.0f, 0.0f, 0.0f, 0.0f};
+            io[e].action = -1;
+        }
+
+        check(vkResetCommandBuffer(mlpCommandBuffer_, 0), "vkResetCommandBuffer(mlp)");
+        VkCommandBufferBeginInfo beginInfo{};
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(mlpCommandBuffer_, &beginInfo),
+              "vkBeginCommandBuffer(mlp)");
+
+        if (timestampQueryPool_ != VK_NULL_HANDLE) {
+            vkCmdResetQueryPool(mlpCommandBuffer_, timestampQueryPool_, kMlpTimestampBase, 2);
+            vkCmdWriteTimestamp(mlpCommandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                timestampQueryPool_, kMlpTimestampBase);
+        }
+
+        // Host writes -> compute shader reads of the fresh feature vectors.
+        VkMemoryBarrier hostBarrier{};
+        hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        hostBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        hostBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(mlpCommandBuffer_, VK_PIPELINE_STAGE_HOST_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &hostBarrier, 0,
+                             nullptr, 0, nullptr);
+
+        vkCmdBindPipeline(mlpCommandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, mlpPipeline_);
+        vkCmdBindDescriptorSets(mlpCommandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                mlpPipelineLayout_, 0, 1, &mlpDescriptorSet_, 0, nullptr);
+        vkCmdDispatch(mlpCommandBuffer_, 1, 1, 1);  // 1 workgroup x 4 invocations = 4 enemies
+
+        if (timestampQueryPool_ != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp(mlpCommandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                timestampQueryPool_, kMlpTimestampBase + 1);
+        }
+
+        // Compute shader SSBO writes -> transfer copy into the staging buffer.
+        VkMemoryBarrier resultBarrier{};
+        resultBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        resultBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        resultBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(mlpCommandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &resultBarrier, 0,
+                             nullptr, 0, nullptr);
+
+        VkBufferCopy copy{};
+        copy.size = sizeof(MlpEnemyIo) * kMlpEnemyCount;
+        vkCmdCopyBuffer(mlpCommandBuffer_, mlpIoBuffer_, mlpStagingBuffer_, 1, &copy);
+
+        check(vkEndCommandBuffer(mlpCommandBuffer_), "vkEndCommandBuffer(mlp)");
+        check(vkResetFences(device_, 1, &mlpFence_), "vkResetFences(mlp)");
+
+        VkSubmitInfo submitInfo{};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submitInfo.commandBufferCount = 1;
+        submitInfo.pCommandBuffers = &mlpCommandBuffer_;
+        check(vkQueueSubmit(graphicsQueue_, 1, &submitInfo, mlpFence_),
+              "vkQueueSubmit(mlp)");
+
+        mlpJobPending_ = true;
+        ++mlpBatchesSubmitted_;
+    }
+
+    // Called from updateGame() before enemy behaviours run. Applies the latest
+    // GPU batch: valid + fresh rows use the MLP argmax state, everything else
+    // falls back to the C++ FSM transition table. Every decision is logged with
+    // its probability vector and the FSM reference for comparison.
+    void applyMlpDecisions(Vec2 playerPos) {
+        if (!mlpEnabled_ || !mlpResultReady_) {
+            return;
+        }
+        mlpResultReady_ = false;
+
+        for (uint32_t e = 0; e < kMlpEnemyCount; ++e) {
+            Entity& enemy = entities_[1 + e];
+            if (enemy.kind != EntityKind::Enemy) {
+                continue;
+            }
+            const MlpDecision& decision = mlpReady_[e];
+            const EnemyState previous = enemy.state;
+            // Stale = the state changed while the job was in flight (e.g. a fallback).
+            const bool stale = previous != decision.stateBefore;
+            const bool fallback = !decision.valid || stale;
+            const EnemyState next =
+                fallback ? fsmNextState(enemy, playerPos) : decision.mlpAction;
+            setEnemyState(enemy, next);
+
+            if (fallback) {
+                ++mlpFallbacksApplied_;
+            }
+            if (enemy.state != previous) {
+                ++mlpStateChanges_;
+            }
+
+            std::ostringstream line;
+            line << std::fixed << std::setprecision(2) << "[MLP] t=" << decision.simTime
+                 << "s enemy[" << (1 + e) << "]: ";
+            if (fallback) {
+                line << "FSM-fallback action=" << enemyStateName(next) << " (mlp argmax="
+                     << enemyStateName(decision.mlpAction) << ")";
+            } else {
+                line << "MLP action=" << enemyStateName(next);
+            }
+            line << " p=[Idle=" << std::setprecision(3) << decision.prob.r
+                 << " Patrol=" << decision.prob.g << " Chase=" << decision.prob.b
+                 << " Attack=" << decision.prob.a << "] conf=" << decision.confidence
+                 << " | FSM ref=" << enemyStateName(decision.fsmSuggestion)
+                 << (decision.mlpAction == decision.fsmSuggestion ? " (agree)" : " (differ)")
+                 << std::setprecision(2) << " dist=" << decision.dist
+                 << " stateTimeNorm=" << decision.stateTimeNorm << " | state "
+                 << enemyStateName(previous) << " -> " << enemyStateName(enemy.state);
+            if (stale) {
+                line << " (stale snapshot)";
+            }
+            std::cout << line.str() << "\n";
+        }
     }
 
     // ---------------------------------------------------------------- ray tracing (BLAS + TLAS)
@@ -2721,10 +3323,12 @@ private:
         // Every frame-in-flight set owns all kMaxTextures sampled-image slots.
         const uint32_t sampledSlots =
             static_cast<uint32_t>(kMaxFramesInFlight) * kMaxTextures;
+        // kMaxFramesInFlight particle SSBO descriptors + 2 for the MLP set (weights + IO).
+        const uint32_t storageBufferSlots = static_cast<uint32_t>(kMaxFramesInFlight) + 2;
         const VkDescriptorPoolSize poolSizes[] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampledSlots},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storageBufferSlots},
             {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
              static_cast<uint32_t>(kMaxFramesInFlight)},
         };
@@ -2733,13 +3337,15 @@ private:
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(poolSizes));
         poolInfo.pPoolSizes = poolSizes;
-        poolInfo.maxSets = kMaxFramesInFlight;
+        // kMaxFramesInFlight graphics/compute sets + 1 dedicated MLP compute set.
+        poolInfo.maxSets = kMaxFramesInFlight + 1;
 
         check(vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_),
               "vkCreateDescriptorPool");
-        std::cout << "Descriptor pool created (" << kMaxFramesInFlight << " sets, "
-                  << sampledSlots << " sampled-image slots, " << kMaxFramesInFlight
-                  << " storage-buffer slots, " << kMaxFramesInFlight
+        std::cout << "Descriptor pool created (" << (kMaxFramesInFlight + 1) << " sets, "
+                  << sampledSlots << " sampled-image slots, " << storageBufferSlots
+                  << " storage-buffer slots (" << kMaxFramesInFlight
+                  << " particle SSBO + 2 MLP), " << kMaxFramesInFlight
                   << " acceleration-structure slots).\n";
     }
 
@@ -2830,6 +3436,47 @@ private:
                   << kMaxTextures << " bindless texture slots + particle SSBO ("
                   << particleInfo.range << " bytes) + TLAS per set, "
                   << (kMaxTextures - textures_.size()) << " texture slots left unbound).\n";
+    }
+
+    // Step 7: dedicated compute descriptor set for the MLP (binding 0 = weights
+    // SSBO, binding 1 = 4 x MlpEnemyIo SSBO). Allocated from the shared pool.
+    void createMlpDescriptorSet() {
+        VkDescriptorSetAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        allocInfo.descriptorPool = descriptorPool_;
+        allocInfo.descriptorSetCount = 1;
+        allocInfo.pSetLayouts = &mlpDescriptorSetLayout_;
+        check(vkAllocateDescriptorSets(device_, &allocInfo, &mlpDescriptorSet_),
+              "vkAllocateDescriptorSets(mlp)");
+
+        VkDescriptorBufferInfo weightInfo{};
+        weightInfo.buffer = mlpWeightsBuffer_;
+        weightInfo.offset = 0;
+        weightInfo.range = sizeof(float) * kMlpWeightCount;
+
+        VkDescriptorBufferInfo ioInfo{};
+        ioInfo.buffer = mlpIoBuffer_;
+        ioInfo.offset = 0;
+        ioInfo.range = sizeof(MlpEnemyIo) * kMlpEnemyCount;
+
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = mlpDescriptorSet_;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].descriptorCount = 1;
+        writes[0].pBufferInfo = &weightInfo;
+
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = mlpDescriptorSet_;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].descriptorCount = 1;
+        writes[1].pBufferInfo = &ioInfo;
+
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+        std::cout << "MLP descriptor set written (binding 0: weights SSBO " << weightInfo.range
+                  << " bytes, binding 1: enemy IO SSBO " << ioInfo.range << " bytes).\n";
     }
 
     // Step 9: one command buffer per frame in flight.
@@ -2949,6 +3596,13 @@ private:
 
         const ViewBounds bounds = viewBounds();
         keepInsideView(player, bounds, false, false);
+        playerMoving_ = length > 0.0f;
+
+        // Enemy MLP (step 7): if a GPU batch arrived since the last frame, apply
+        // its argmax states now (with FSM fallback for invalid/uncertain rows).
+        // Between ~10 Hz decisions enemies keep executing the behaviour of
+        // their current state via updateEnemyBehavior().
+        applyMlpDecisions(player.pos);
 
         const AABB playerBox = makeAABB(player.pos, player.baseScale);
 
@@ -2956,14 +3610,19 @@ private:
             Entity& entity = entities_[i];
 
             if (entity.kind == EntityKind::Enemy) {
-                const EnemyState previous = entity.state;
-                updateEnemy(entity, player.pos, bounds, dt);
+                if (mlpEnabled_) {
+                    updateEnemyBehavior(entity, player.pos, bounds, dt);
+                } else {
+                    // --fsm: pure C++ FSM path, identical to steps 4-6.
+                    const EnemyState previous = entity.state;
+                    updateEnemy(entity, player.pos, bounds, dt);
 
-                if (entity.state != previous) {
-                    std::cout << "[FSM] enemy[" << i << "]: "
-                              << enemyStateName(previous) << " -> "
-                              << enemyStateName(entity.state)
-                              << " (dist=" << distance(entity.pos, player.pos) << ")\n";
+                    if (entity.state != previous) {
+                        std::cout << "[FSM] enemy[" << i << "]: "
+                                  << enemyStateName(previous) << " -> "
+                                  << enemyStateName(entity.state)
+                                  << " (dist=" << distance(entity.pos, player.pos) << ")\n";
+                    }
                 }
 
                 // AABB collision between the player and this enemy. Log only when an
@@ -3340,6 +3999,24 @@ private:
                   << kRtEntityInstanceCount
                   << " entity instances rebuilt every frame, orbiting light "
                      "(CameraUBO::light).\n";
+        if (mlpEnabled_) {
+            std::cout << "  enemy policy: MLP compute shader (mlp.comp): " << kMlpInputCount
+                      << " -> " << kMlpHidden1 << " -> " << kMlpHidden2 << " -> "
+                      << kMlpOutputCount << " ReLU/softmax, " << kMlpWeightCount
+                      << " fixed weights (" << kMlpWeightCount * sizeof(float)
+                      << " bytes) in SSBO, " << kMlpEnemyCount
+                      << " enemies per dispatch every " << std::fixed
+                      << std::setprecision(0) << (kMlpDecisionPeriod * 1000.0f)
+                      << " ms (" << std::setprecision(1) << (1.0f / kMlpDecisionPeriod)
+                      << " Hz), async staging readback; FSM kept as reference + fallback.\n"
+                      << "  MLP inputs/enemy: [dist/detectRadius, atan2(dy,dx)/pi, "
+                         "stateTime/idleDuration, playerMoving | one-hot Idle/Patrol/Chase/Attack]; "
+                         "weights W1[24][8] b1[24] W2[16][24] b2[16] W3[4][16] b3[4].\n"
+                      << std::defaultfloat << std::setprecision(6);
+        } else {
+            std::cout << "  enemy policy: pure C++ FSM (--fsm): MLP compute policy disabled, "
+                         "enemies use fsmNextState() every frame.\n";
+        }
 
         double previousTime = glfwGetTime();
         const double loopStart = previousTime;
@@ -3357,7 +4034,12 @@ private:
             lastDeltaTime_ = dt;
             simulationTime_ += dt;
 
+            // Step 7: pick up a finished MLP batch (non-blocking fence poll),
+            // let updateGame apply it, then start the next ~10 Hz decision from
+            // the freshly updated game state before recording this frame.
+            pollMlpResult();
             updateGame(dt);
+            submitMlpDecisionIfDue(dt);
             render();
             ++renderedFrames;
 
@@ -3369,6 +4051,14 @@ private:
             }
         }
         check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle");
+
+        // A batch submitted on the very last frame was never polled/applied;
+        // its fence is already signaled after vkDeviceWaitIdle, just retire it.
+        if (mlpJobPending_) {
+            check(vkWaitForFences(device_, 1, &mlpFence_, VK_TRUE, UINT64_MAX),
+                  "vkWaitForFences(mlp)");
+            mlpJobPending_ = false;
+        }
 
         // All GPU work is idle now: read back the last in-flight timestamp pairs.
         for (uint32_t slot = 0; slot < static_cast<uint32_t>(kMaxFramesInFlight); ++slot) {
@@ -3390,6 +4080,34 @@ private:
                       << " s = " << std::setprecision(1)
                       << (static_cast<double>(renderedFrames) / elapsed) << " FPS."
                       << std::defaultfloat << std::setprecision(6) << "\n";
+        }
+
+        if (!mlpEnabled_) {
+            std::cout << "MLP summary: disabled (--fsm pure C++ FSM fallback mode).\n";
+        } else if (mlpBatchesSubmitted_ == 0) {
+            std::cout << "MLP summary: no decision dispatched.\n";
+        } else {
+            std::cout << "MLP summary: " << mlpBatchesSubmitted_ << " GPU dispatches ("
+                      << std::fixed << std::setprecision(1)
+                      << (kMlpDecisionPeriod * 1000.0f) << " ms period), "
+                      << mlpDecisionsEvaluated_ << " enemy decisions ("
+                      << kMlpEnemyCount << " per batch)";
+            if (mlpGpuSamples_ > 0) {
+                std::cout << ", inference avg " << std::setprecision(4)
+                          << (mlpGpuMsSum_ / static_cast<double>(mlpGpuSamples_))
+                          << " ms (min " << mlpGpuMsMin_ << " ms, max " << mlpGpuMsMax_
+                          << " ms)";
+            }
+            std::cout << "; MLP state changes " << mlpStateChanges_ << ", FSM fallbacks "
+                      << mlpFallbacksApplied_ << ", agreement with FSM reference "
+                      << mlpAgreements_ << "/" << mlpDecisionsEvaluated_;
+            if (mlpDecisionsEvaluated_ > 0) {
+                std::cout << " (" << std::setprecision(1)
+                          << (100.0 * static_cast<double>(mlpAgreements_) /
+                              static_cast<double>(mlpDecisionsEvaluated_))
+                          << "%)";
+            }
+            std::cout << "." << std::defaultfloat << std::setprecision(6) << "\n";
         }
     }
 
@@ -3544,6 +4262,55 @@ private:
                 particleBufferMemory_ = VK_NULL_HANDLE;
             }
 
+            // Enemy MLP (step 7): compute pipeline, fence, weights/IO/staging buffers.
+            // (mlpCommandBuffer_ is owned by commandPool_, already destroyed above.)
+            if (mlpPipeline_ != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device_, mlpPipeline_, nullptr);
+                mlpPipeline_ = VK_NULL_HANDLE;
+            }
+            if (mlpPipelineLayout_ != VK_NULL_HANDLE) {
+                vkDestroyPipelineLayout(device_, mlpPipelineLayout_, nullptr);
+                mlpPipelineLayout_ = VK_NULL_HANDLE;
+            }
+            if (mlpFence_ != VK_NULL_HANDLE) {
+                vkDestroyFence(device_, mlpFence_, nullptr);
+                mlpFence_ = VK_NULL_HANDLE;
+            }
+            if (mlpIoMapped_ != nullptr && mlpIoMemory_ != VK_NULL_HANDLE) {
+                vkUnmapMemory(device_, mlpIoMemory_);
+                mlpIoMapped_ = nullptr;
+            }
+            if (mlpStagingMapped_ != nullptr && mlpStagingMemory_ != VK_NULL_HANDLE) {
+                vkUnmapMemory(device_, mlpStagingMemory_);
+                mlpStagingMapped_ = nullptr;
+            }
+            if (mlpWeightsBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, mlpWeightsBuffer_, nullptr);
+            }
+            if (mlpWeightsMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, mlpWeightsMemory_, nullptr);
+            }
+            if (mlpIoBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, mlpIoBuffer_, nullptr);
+            }
+            if (mlpIoMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, mlpIoMemory_, nullptr);
+            }
+            if (mlpStagingBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, mlpStagingBuffer_, nullptr);
+            }
+            if (mlpStagingMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, mlpStagingMemory_, nullptr);
+            }
+            mlpWeightsBuffer_ = VK_NULL_HANDLE;
+            mlpWeightsMemory_ = VK_NULL_HANDLE;
+            mlpIoBuffer_ = VK_NULL_HANDLE;
+            mlpIoMemory_ = VK_NULL_HANDLE;
+            mlpStagingBuffer_ = VK_NULL_HANDLE;
+            mlpStagingMemory_ = VK_NULL_HANDLE;
+            mlpDescriptorSet_ = VK_NULL_HANDLE;
+            mlpCommandBuffer_ = VK_NULL_HANDLE;
+
             // Ray tracing (step 6): TLAS slots first, then BLAS + build inputs.
             for (TlasSlot& slot : tlasSlots_) {
                 if (slot.instancesMapped != nullptr) {
@@ -3616,6 +4383,10 @@ private:
         cleanupSwapchain();
 
         if (device_ != VK_NULL_HANDLE) {
+            if (mlpDescriptorSetLayout_ != VK_NULL_HANDLE) {
+                vkDestroyDescriptorSetLayout(device_, mlpDescriptorSetLayout_, nullptr);
+                mlpDescriptorSetLayout_ = VK_NULL_HANDLE;
+            }
             if (descriptorSetLayout_ != VK_NULL_HANDLE) {
                 vkDestroyDescriptorSetLayout(device_, descriptorSetLayout_, nullptr);
                 descriptorSetLayout_ = VK_NULL_HANDLE;
@@ -3697,6 +4468,37 @@ private:
     float lastDeltaTime_ = 0.0f;
     float simulationTime_ = 0.0f;
     Vec4 uboLight_{0.0f, 0.0f, kLightIntensity, 0.0f};  // orbiting light for RT shading
+
+    // Enemy MLP (step 7): compute policy, fixed weights -> SSBO, async 10 Hz decisions.
+    VkDescriptorSetLayout mlpDescriptorSetLayout_ = VK_NULL_HANDLE;
+    VkPipelineLayout mlpPipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline mlpPipeline_ = VK_NULL_HANDLE;
+    VkDescriptorSet mlpDescriptorSet_ = VK_NULL_HANDLE;
+    VkBuffer mlpWeightsBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory mlpWeightsMemory_ = VK_NULL_HANDLE;
+    VkBuffer mlpIoBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory mlpIoMemory_ = VK_NULL_HANDLE;
+    void* mlpIoMapped_ = nullptr;
+    VkBuffer mlpStagingBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory mlpStagingMemory_ = VK_NULL_HANDLE;
+    void* mlpStagingMapped_ = nullptr;
+    VkCommandBuffer mlpCommandBuffer_ = VK_NULL_HANDLE;
+    VkFence mlpFence_ = VK_NULL_HANDLE;
+    std::array<MlpDecision, kMlpEnemyCount> mlpInFlight_{};  // snapshot of the in-flight GPU job
+    std::array<MlpDecision, kMlpEnemyCount> mlpReady_{};     // latest read-back decisions
+    bool mlpResultReady_ = false;
+    bool mlpJobPending_ = false;
+    bool playerMoving_ = false;
+    float mlpDecisionAccumulator_ = kMlpDecisionPeriod;  // first batch at the end of frame 1
+    uint64_t mlpBatchesSubmitted_ = 0;
+    uint64_t mlpDecisionsEvaluated_ = 0;
+    uint64_t mlpAgreements_ = 0;
+    uint64_t mlpStateChanges_ = 0;
+    uint64_t mlpFallbacksApplied_ = 0;
+    double mlpGpuMsSum_ = 0.0;
+    double mlpGpuMsMin_ = 0.0;
+    double mlpGpuMsMax_ = 0.0;
+    uint64_t mlpGpuSamples_ = 0;
 
     // Ray tracing (step 6): VK_KHR_ray_query. BLAS = unit thin box (12 triangles),
     // one TLAS slot per frame in flight (6 entity instances, rebuilt every frame).
@@ -3780,20 +4582,25 @@ private:
     }};
 
     int maxFrames_ = 0;
+    bool mlpEnabled_ = true;  // false with --fsm: pure C++ FSM path (no MLP dispatches)
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
     int maxFrames = 0;
+    bool mlpEnabled = true;
 
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
         if (argument == "--frames" && i + 1 < argc) {
             maxFrames = std::atoi(argv[++i]);
+        } else if (argument == "--fsm") {
+            mlpEnabled = false;
         } else if (argument == "--help" || argument == "-h") {
-            std::cout << "Usage: vulkan_and_game [--frames N]\n"
-                         "  --frames N   render N frames, then exit (0 = run until window closes)\n";
+            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm]\n"
+                         "  --frames N   render N frames, then exit (0 = run until window closes)\n"
+                         "  --fsm        disable the GPU MLP policy and use the pure C++ FSM only\n";
             return EXIT_SUCCESS;
         } else {
             std::cerr << "Unknown argument: " << argument << "\n";
@@ -3807,7 +4614,7 @@ int main(int argc, char** argv) {
               << ", " << kWidth << "x" << kHeight << ")\n";
 
     try {
-        VulkanApp app(maxFrames);
+        VulkanApp app(maxFrames, mlpEnabled);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";

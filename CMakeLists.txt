@@ -40,6 +40,7 @@ set(PARTICLE_FRAG_SPV "${SHADER_BIN_DIR}/particle.frag.spv")
 set(PARTICLE_COMP_SPV "${SHADER_BIN_DIR}/particle.comp.spv")
 set(BACKGROUND_VERT_SPV "${SHADER_BIN_DIR}/background.vert.spv")
 set(BACKGROUND_FRAG_SPV "${SHADER_BIN_DIR}/background.frag.spv")
+set(MLP_COMP_SPV "${SHADER_BIN_DIR}/mlp.comp.spv")
 
 add_custom_command(
     OUTPUT "${VERT_SPV}"
@@ -97,10 +98,18 @@ add_custom_command(
     COMMENT "Compiling background.frag"
     VERBATIM
 )
+add_custom_command(
+    OUTPUT "${MLP_COMP_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=comp --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/mlp.comp" -o "${MLP_COMP_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/mlp.comp"
+    COMMENT "Compiling mlp.comp"
+    VERBATIM
+)
 add_custom_target(shaders ALL DEPENDS
     "${VERT_SPV}" "${FRAG_SPV}"
     "${PARTICLE_VERT_SPV}" "${PARTICLE_FRAG_SPV}" "${PARTICLE_COMP_SPV}"
-    "${BACKGROUND_VERT_SPV}" "${BACKGROUND_FRAG_SPV}")
+    "${BACKGROUND_VERT_SPV}" "${BACKGROUND_FRAG_SPV}" "${MLP_COMP_SPV}")
 
 # --- Executable -------------------------------------------------------------
 add_executable(vulkan_and_game
