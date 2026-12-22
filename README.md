@@ -6,12 +6,16 @@ sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer camera + 
 push constant**, **va chạm AABB + AI kẻ địch bằng FSM**, **nhiều texture bindless
 (descriptor indexing)**, **compute shader mô phỏng 16384 particle bằng GPU**, **ray tracing
 bằng `VK_KHR_ray_query`** (bóng + ánh sáng 2D đổ từ một đèn quay quanh lên sàn và 6 sprite,
-1 ray/pixel) và **MLP nhỏ `8 → 24 → 16 → 4` chạy bằng Vulkan compute shader** (~10 Hz) để
+1 ray/pixel), **MLP nhỏ `8 → 24 → 16 → 4` chạy bằng Vulkan compute shader** (~10 Hz) để
 4 enemy quyết định Idle/Patrol/Chase/Attack (FSM C++ giữ làm tham chiếu + fallback; `--fsm`
-chạy FSM thuần). Game có 1 player điều khiển bằng WASD / mũi tên + 4 enemy + 1 object xoay,
-mỗi loại dùng texture riêng trong một mảng `sampler2D[]`, cộng thêm đàn particle
-plasma/ember được compute pipeline độc lập cập nhật mỗi frame rồi vẽ bằng một instanced draw,
-và một **BLAS/TLAS** cập nhật mỗi frame để đổ bóng ray-traced.
+chạy FSM thuần), **mesh shader `VK_EXT_mesh_shader`** (task + mesh shader mở rộng 16384
+particle từ SSBO thành quad, thay cho instanced draw; `--legacy-particles` giữ đường cũ để
+so sánh/fallback) và **ghi command buffer đa luồng** (2 worker thread, mỗi worker 1 command
+pool riêng + secondary command buffer, primary gom bằng `vkCmdExecuteCommands`, 1 submit).
+Game có 1 player điều khiển bằng WASD / mũi tên + 4 enemy + 1 object xoay, mỗi loại dùng
+texture riêng trong một mảng `sampler2D[]`, cộng thêm đàn particle plasma/ember được compute
+pipeline độc lập cập nhật mỗi frame rồi vẽ bằng task + mesh shader, và một **BLAS/TLAS**
+cập nhật mỗi frame để đổ bóng ray-traced.
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -25,7 +29,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ + `--fsm` + test phím/MLP + visual test 3000 frame, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + test phím/MLP + visual test 3000 frame, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
@@ -33,16 +37,18 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Model + tint + texture | Push constant 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte padding) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
 | AI / va chạm | 4 enemy Idle/Patrol/Chase/Attack; trạng thái do **MLP trên GPU** quyết định ở 10 Hz (fallback FSM C++), `--fsm` dùng FSM C++ thuần (`fsmNextState` trong `src/game.cpp`); AABB player–enemy, log `Hit` khi chồng lấn |
 | Enemy MLP | `mlp.comp` (GLSL 450): **8 → 24 → 16 → 4**, ReLU + softmax, **684 trọng số cố định** (2736 byte) trong SSBO (binding 0) + IO SSBO 4 × 64 byte (binding 1), descriptor set + pipeline riêng; 1 workgroup × 4 invocation = 4 enemy/dispatch, chạy **~10 Hz** (không phải mỗi frame), fence async + staging readback; argmax → state, FSM C++ làm tham chiếu + fallback |
-| Compute particles | Compute pipeline riêng (`particle.comp`, 256 invocation/workgroup, 64 workgroup/frame), SSBO 16384 × 32 byte = 512 KiB (`HOST_VISIBLE \| DEVICE_LOCAL`), binding 2 (vertex + compute), barrier `COMPUTE → VERTEX`, push constant compute 96 byte |
-| Vẽ particle | `particle.vert` + `particle.frag`, 1 instanced draw `vkCmdDraw(4, 16384)` (triangle-strip quad đọc SSBO qua `gl_InstanceIndex`), additive blend, không cần vertex buffer |
-| Hiệu năng | Compute dispatch particle ~0.004 ms/frame (GPU timestamp), MLP inference ~0.010 ms/batch 4 enemy (10 batch/s), 1280×720 ~119–121 FPS kể cả ray query (120 frame: 0.990 s = 121.2 FPS; 3000 frame visual test: particle avg 0.004 ms, MLP avg 0.0099 ms, 120.0 FPS) |
+| Compute particles | Compute pipeline riêng (`particle.comp`, 256 invocation/workgroup, 64 workgroup/frame), SSBO 16384 × 32 byte = 512 KiB (`HOST_VISIBLE \| DEVICE_LOCAL`), binding 2 (vertex + compute + mesh), barrier `COMPUTE → MESH_SHADER_EXT` (legacy: `VERTEX`), push constant compute 96 byte |
+| Vẽ particle | **`VK_EXT_mesh_shader`** (mặc định): `particle.task` (1 task workgroup, `EmitMeshTasksEXT(256,1,1)` + task payload) → `particle.mesh` (256 workgroup × 64 invocation, mỗi invocation 1 particle → 4 đỉnh + 2 tam giác, `SetMeshOutputsEXT`, đọc SSBO binding 2) → `particle.frag` (additive blend giữ nguyên), vẽ bằng `vkCmdDrawMeshTasksEXT(1, 1, 1)`, không vertex buffer; **legacy fallback** (`--legacy-particles` hoặc GPU thiếu extension): `particle.vert` + `particle.frag`, 1 instanced draw `vkCmdDraw(4, 16384)` |
+| Mesh shader | Probe lúc khởi động: `VK_EXT_mesh_shader` có trên RX 7600 (API 1.4.367), `taskShader = 1`, `meshShader = 1`, `multiviewMeshShader = 1`, `primitiveFragmentShadingRateMeshShader = 1`, `meshShaderQueries = 0`; giới hạn: task 1024 invocation, payload 16384 B, task shared 32768 B, mesh 256 invocation, max output 256 đỉnh / 256 primitive / 8192 layer, output memory 32768 B; `vkCmdDrawMeshTasksEXT` load qua `vkGetDeviceProcAddr`; task/mesh SPIR-V compile `--target-env=vulkan1.2` (SPIR-V 1.5, `OpExecutionMode LocalSize`) |
+| Ghi command buffer đa luồng | 2 worker thread persistent, mỗi worker 1 `VkCommandPool` riêng trên graphics family 0 + 2 secondary command buffer (1/frame-in-flight); worker 0 record RT background + entities[0..2], worker 1 record entities[3..5] + particle task/mesh draw; main thread record primary (compute particle + MLP + TLAS) song song; primary dùng `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`, 1 `vkQueueSubmit`/frame; join worker trước khi destroy pool lúc cleanup, resize an toàn |
+| Hiệu năng | Compute dispatch particle ~0.003–0.004 ms/frame (GPU timestamp), MLP inference ~0.010 ms/batch 4 enemy (10 batch/s), 1280×720 ~120–121 FPS kể cả ray query + mesh shader + ghi đa luồng (120 frame: 0.990 s = 121.2 FPS; A/B 600 frame: mesh 5.002 s = 120.0 FPS vs legacy 4.996 s = 120.1 FPS; 3000 frame visual test: particle avg 0.004 ms, MLP avg 0.0094 ms, 25.078 s = 119.6 FPS); cửa sổ ghi song song trung bình ~0.33 ms/frame (gồm cả phần main thread record compute + TLAS) |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ## Cấu trúc
 
 ```
 vulkan_and_game/
-├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (8 shader), copy shader/texture
+├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (10 shader), copy shader/texture
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
@@ -51,7 +57,9 @@ vulkan_and_game/
 │   ├── background.vert     # full-screen triangle, unproject NDC → world XY trên mặt phẳng z = 0
 │   ├── background.frag     # sàn ray-traced: 1 shadow ray/pixel tới đèn qua TLAS, vẽ vùng sáng + bóng đổ
 │   ├── particle.comp       # compute: cập nhật pos/vel cho 16384 particle trong SSBO (hút về player, nổ khi Attack, dội biên)
-│   ├── particle.vert       # instanced quad: đọc particle SSBO qua gl_InstanceIndex, nhân camera.viewProj
+│   ├── particle.vert       # legacy fallback (--legacy-particles): instanced quad đọc particle SSBO qua gl_InstanceIndex, nhân camera.viewProj
+│   ├── particle.task       # task shader (VK_EXT_mesh_shader): 1 task workgroup, EmitMeshTasksEXT(256,1,1), task payload = particleCount
+│   ├── particle.mesh       # mesh shader: 64 invocation/workgroup, mỗi invocation 1 particle từ SSBO → 4 đỉnh + 2 tam giác (max_vertices=256, max_primitives=128)
 │   ├── particle.frag       # đĩa sáng mềm thủ tục (không cần texture), additive blend
 │   └── mlp.comp            # compute: MLP 8 → 24 → 16 → 4 (ReLU + softmax), 1 invocation/enemy, đọc weights SSBO + IO SSBO, ~10 Hz
 ├── textures/
@@ -67,7 +75,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 10 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute)
+    ├── main.cpp            # toàn bộ 10 bước + 11 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, fsmNextState/setEnemyState/updateEnemyBehavior/updateEnemy (FSM)
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
@@ -79,7 +87,9 @@ vulkan_and_game/
 build.bat
 run.bat                 :: chạy tới khi đóng cửa sổ (enemy do MLP compute quyết định)
 run.bat --frames 60     :: chạy 60 frame rồi tự thoát (smoke test)
+run.bat --frames 120    :: chạy 120 frame, in log mesh shader + ghi đa luồng + tổng kết
 run.bat --fsm           :: tắt MLP, dùng FSM C++ thuần (so sánh / fallback)
+run.bat --legacy-particles :: dùng pipeline particle.vert instanced cũ thay cho task+mesh (A/B, fallback)
 run.bat --help          :: in các tuỳ chọn
 ```
 
@@ -123,6 +133,21 @@ thái `Attack`, sóng xung kích đẩy các particle gần đó bật ra ngoài
 va chạm/FSM. Mỗi frame console in `[Particles] frame N: 16384 particles, 64x256 workgroups,
 compute dispatch = 0.004 ms (GPU)`; khi thoát in `Particle summary: ...` (avg/min/max dispatch
 + FPS).
+
+Từ Mở rộng 11, particle được vẽ bằng **task + mesh shader** (`VK_EXT_mesh_shader`):
+`particle.task` phát 256 mesh workgroup, `particle.mesh` mở rộng 64 particle/workgroup
+thành quad (4 đỉnh + 2 tam giác mỗi particle) rồi `particle.frag` + additive blend như cũ;
+`vkCmdDrawMeshTasksEXT(1, 1, 1)` thay cho `vkCmdDraw(4, 16384)`. Log khởi động in khả năng
+`VK_EXT_mesh_shader` + giới hạn RX 7600, và khi thoát in `Mesh shader summary: ACTIVE ...`.
+Chạy `run.bat --legacy-particles` để dùng lại pipeline `particle.vert` cũ (A/B FPS); nếu GPU
+không có `taskShader` + `meshShader`, chương trình tự fallback legacy và in
+`Mesh shader summary: INACTIVE ...` (không bật mesh giả).
+
+Command buffer được ghi **đa luồng** (Mở rộng 11): 2 worker thread, mỗi worker có command
+pool riêng + secondary command buffer riêng, ghi song song với primary (compute + TLAS) rồi
+primary gom lại bằng `vkCmdExecuteCommands` trong cùng render pass; vẫn 1 `vkQueueSubmit`
+trên graphics queue. Khi thoát in `Recording summary: ...` (2 worker, 2 pool, 4 secondary,
+số lần record, cửa sổ ghi song song trung bình).
 
 Nền màn hình là một **sàn ray-traced** (Mở rộng 9): một đèn điểm màu cam chạy theo quỹ đạo
 elip quanh vùng chơi, tạo vùng sáng ấm trên sàn; mỗi sprite (player, 4 enemy, object) là một
@@ -331,7 +356,14 @@ glslc -fshader-stage=vert --target-env=vulkan1.3 particle.vert -o particle.vert.
 glslc -fshader-stage=frag --target-env=vulkan1.3 particle.frag -o particle.frag.spv
 # Mở rộng 10 (MLP enemy policy):
 glslc -fshader-stage=comp --target-env=vulkan1.3 mlp.comp -o mlp.comp.spv
+# Mở rộng 11 (VK_EXT_mesh_shader — particle task + mesh):
+glslc -fshader-stage=task --target-env=vulkan1.2 particle.task -o particle.task.spv
+glslc -fshader-stage=mesh --target-env=vulkan1.2 particle.mesh -o particle.mesh.spv
 ```
+
+(Task/mesh compile bằng `--target-env=vulkan1.2` để glslc phát SPIR-V 1.5 với
+`OpExecutionMode LocalSize`; `vulkan1.3` sinh `LocalSizeId` đòi feature `maintenance4` — xem
+Mở rộng 11.)
 
 `createGraphicsPipeline()`:
 
@@ -349,38 +381,45 @@ glslc -fshader-stage=comp --target-env=vulkan1.3 mlp.comp -o mlp.comp.spv
   12 byte padding).
 
 Ngoài ra còn các pipeline khác: `backgroundPipeline_` (graphics, sàn ray-traced — Mở rộng 9),
-`particlePipeline_` (graphics, vẽ particle) + `computePipeline_` (compute, mô phỏng particle —
-Mở rộng 8) và `mlpPipeline_` (compute, MLP quyết định enemy — Mở rộng 10).
+`particlePipeline_` (graphics, vẽ particle: task + mesh + fragment từ Mở rộng 11, hoặc
+vertex + fragment legacy) + `computePipeline_` (compute, mô phỏng particle — Mở rộng 8) và
+`mlpPipeline_` (compute, MLP quyết định enemy — Mở rộng 10).
 
 ## Bước 9 — Command buffer + vòng lặp
 
-`recordCommandBuffer()` ghi:
+`recordCommandBuffer()` (primary, main thread) phối hợp với `recordSecondaryCommandBuffer()`
+(2 worker thread — Mở rộng 11):
 
 ```
-barrier WAR (VERTEX -> COMPUTE) cho particle SSBO
-bind compute pipeline + descriptor set của frame + push constant compute (96 byte)
-vkCmdDispatch(64, 1, 1)            -- particle.comp cập nhật 16384 particle trong SSBO
-barrier RAW (COMPUTE -> VERTEX) cho particle SSBO
-begin render pass (clear màu nền 0.03, 0.03, 0.05)
-bind pipeline sprite
-set viewport + scissor theo extent
-bind vertex buffer + index buffer (uint32)
-bind descriptor set của frame (UBO camera + mảng bindless textures[8] + particle SSBO)
-for mỗi entity:
-    vkCmdPushConstants(model + tint + textureIndex, 96 byte, VERTEX|FRAGMENT)
-    vkCmdDrawIndexed(6 index)
-bind particle pipeline + descriptor set của frame
-vkCmdDraw(4, 16384)                -- 1 instanced draw: quad 4 đỉnh × 16384 particle
-end render pass
+worker 0 (secondary[0]): viewport + scissor -> background RT (3 đỉnh) -> 3 sprite entities[0..2]
+worker 1 (secondary[1]): viewport + scissor -> 3 sprite entities[3..5] -> particle task+mesh draw
+primary (main thread, song song với 2 worker):
+    barrier WAR (MESH_SHADER_EXT -> COMPUTE) cho particle SSBO [legacy: VERTEX -> COMPUTE]
+    bind compute pipeline + descriptor set của frame + push constant compute (96 byte)
+    vkCmdDispatch(64, 1, 1)            -- particle.comp cập nhật 16384 particle trong SSBO
+    barrier RAW (COMPUTE -> MESH_SHADER_EXT) cho particle SSBO [legacy: COMPUTE -> VERTEX]
+    (Mở rộng 9) updateTlasInstances + build TLAS + barrier
+    wait 2 worker thread ghi xong secondary
+    begin render pass (clear màu nền 0.03, 0.03, 0.05, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)
+    vkCmdExecuteCommands(secondary[0], secondary[1])
+    end render pass
+    -- thứ tự vẽ giữ nguyên: background -> entities[0..5] -> particles (additive)
 ```
+
+Trong mỗi secondary: bind pipeline sprite, bind vertex/index buffer + descriptor set của
+frame (UBO camera + mảng bindless textures[8] + particle SSBO), với từng entity
+`vkCmdPushConstants(model + tint + textureIndex, 96 byte, VERTEX|FRAGMENT)` rồi
+`vkCmdDrawIndexed(6 index)`; cuối secondary[1] bind `particlePipeline_` + descriptor set,
+push task constant (8 byte) rồi `vkCmdDrawMeshTasksEXT(1, 1, 1)` (legacy: `vkCmdDraw(4, 16384)`).
 
 `render()` mỗi frame:
 
 1. `vkWaitForFences` chờ frame slot trước xong.
 2. Cập nhật UBO camera của frame (`view * projection`) — 1 lần/frame, dùng cho mọi sprite.
 3. `vkAcquireNextImageKHR` lấy swapchain image.
-4. Reset fence + command buffer, record lại (trong đó push model + draw từng entity).
-5. `vkQueueSubmit` với wait `imageAvailable`, signal `renderFinished`.
+4. Reset fence + primary command buffer; dispatch 2 worker thread ghi secondary; main thread
+   ghi primary (compute + TLAS) rồi chờ worker và `vkCmdExecuteCommands` 2 secondary.
+5. `vkQueueSubmit` với wait `imageAvailable`, signal `renderFinished` (1 lần/frame).
 6. `vkQueuePresentKHR`.
 
 `mainLoop()` mỗi vòng: `glfwPollEvents` → tính `dt = glfwGetTime() - previousTime` →
@@ -909,20 +948,29 @@ cùng SSBO và vẽ tất cả particle bằng **một instanced draw duy nhất
 FSM, AABB, 4 texture bindless, camera UBO, push constant 96 byte của sprite và resize giữ
 nguyên hành vi.
 
-Luồng một frame (tất cả trong cùng command buffer, cùng queue graphics+compute):
+> **Cập nhật từ Mở rộng 11:** đường vẽ mặc định của particle bây giờ là task + mesh shader
+> (`particle.task` → `particle.mesh` → `particle.frag`, `vkCmdDrawMeshTasksEXT(1,1,1)`).
+> Pipeline instanced `particle.vert` + `vkCmdDraw(4, 16384)` dưới đây được giữ làm fallback
+> (`--legacy-particles` hoặc GPU không hỗ trợ `VK_EXT_mesh_shader`); barrier dùng
+> `VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT` cho mesh path và `VK_PIPELINE_STAGE_VERTEX_SHADER_BIT`
+> cho legacy.
+
+Luồng một frame (tất cả trong cùng lần submit, cùng queue graphics+compute; từ Mở rộng 11
+các lệnh trong render pass nằm ở secondary command buffer của 2 worker thread):
 
 ```
-recordCommandBuffer(frameIndex):
-    barrier WAR  VERTEX  -> COMPUTE  (SSBO read -> SSBO write)
+recordCommandBuffer(frameIndex) [primary] + recordSecondaryCommandBuffer() [2 worker]:
+    barrier WAR  MESH_SHADER_EXT -> COMPUTE  (SSBO read -> SSBO write; legacy: VERTEX -> COMPUTE)
     timestamp start
     bind compute pipeline + descriptorSets_[frameIndex] + push constant compute (96 B)
     vkCmdDispatch(64, 1, 1)                  -- 64 workgroup × 256 invocation = 16384 particle
     timestamp end
-    barrier RAW  COMPUTE -> VERTEX   (SSBO write -> SSBO read)
-    render pass:
+    barrier RAW  COMPUTE -> MESH_SHADER_EXT  (SSBO write -> SSBO read; legacy: COMPUTE -> VERTEX)
+    render pass (secondary command buffers):
         vẽ 6 sprite như cũ (bindless)
         bind particlePipeline_ + descriptorSets_[frameIndex]
-        vkCmdDraw(4, 16384)                  -- 16384 instance × quad 4 đỉnh (triangle strip)
+        vkCmdDrawMeshTasksEXT(1, 1, 1)       -- 256 mesh workgroup × 64 invocation × 1 quad (4 đỉnh + 2 tam giác)
+        [--legacy-particles: vkCmdDraw(4, 16384)]
     end render pass
 ```
 
@@ -1006,7 +1054,9 @@ CPU đọc/ghi SSBO sau lần upload đầu.
 
 - **Descriptor set layout** (dùng chung cho cả 3 pipeline) thêm binding 2:
   `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`, `descriptorCount = 1`, stage
-  `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT` (vertex đọc, compute ghi).
+  `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT` (vertex đọc, compute ghi); từ
+  Mở rộng 11 thêm `VK_SHADER_STAGE_MESH_BIT_EXT` cho binding 2 (và binding 0 camera UBO) khi
+  pipeline task+mesh active → `VERTEX | COMPUTE | MESH` / `VERTEX | FRAGMENT | MESH`.
   `bindingFlags = {0, PARTIALLY_BOUND, 0}`; `bindingCount = 3`.
 - **Descriptor pool**: thêm `kMaxFramesInFlight = 2` slot `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`.
 - **`createDescriptorSets()`**: mỗi set ghi thêm 1 `VkWriteDescriptorSet` cho binding 2 với
@@ -1016,10 +1066,12 @@ CPU đọc/ghi SSBO sau lần upload đầu.
   tạo `computePipelineLayout_` = `descriptorSetLayout_` + 1 push constant range
   `VK_SHADER_STAGE_COMPUTE_BIT`, offset 0, size 96 byte; `vkCreateComputePipelines`.
 - **`createParticlePipeline()`** (gọi trong `initVulkan()` và cả trong `recreateSwapchain()`
-  vì gắn với `renderPass_`): nạp `particle.vert.spv` + `particle.frag.spv`; **không** có
-  vertex binding/attribute; topology `TRIANGLE_STRIP`; dynamic state `VIEWPORT + SCISSOR`;
-  cull none; **additive blending** (`ONE, ONE` cho cả color và alpha) để particle cộng sáng
-  lên trên sprite đã vẽ; `particlePipelineLayout_` = `descriptorSetLayout_` (không push constant).
+  vì gắn với `renderPass_`): từ Mở rộng 11, nếu `useMeshParticles_` thì nạp
+  `particle.task.spv` + `particle.mesh.spv` + `particle.frag.spv` (3 stage task/mesh/fragment,
+  `TRIANGLE_LIST`, push constant 8 byte ở stage task); nếu không (fallback legacy) thì nạp
+  `particle.vert.spv` + `particle.frag.spv` (`TRIANGLE_STRIP`, không push constant). Cả hai
+  đều: **không** vertex binding/attribute; dynamic state `VIEWPORT + SCISSOR`; cull none;
+  **additive blending** (`ONE, ONE` cho cả color và alpha); layout = `descriptorSetLayout_`.
 
 Queue: dùng chung **queue family 0** (flags `GRAPHICS|COMPUTE|TRANSFER|SPARSE`, present = yes)
 và cùng `graphicsQueue_`; compute + graphics nằm chung 1 `vkQueueSubmit` mỗi frame nên không
@@ -1030,13 +1082,17 @@ cần semaphore phụ hay queue riêng.
 Trong `recordCommandBuffer()` (trước `vkCmdBeginRenderPass`):
 
 ```cpp
-// WAR: frame trước (vertex shader) đọc SSBO xong mới cho compute frame này ghi đè.
-vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+// Stage đọc SSBO của particle: MESH_SHADER_EXT (task+mesh, Mở rộng 11) hoặc VERTEX (legacy).
+const VkPipelineStageFlags particleConsumerStage =
+    useMeshParticles_ ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT
+                      : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+// WAR: frame trước (mesh/vertex shader) đọc SSBO xong mới cho compute frame này ghi đè.
+vkCmdPipelineBarrier(cmd, particleConsumerStage,
                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, ...);  // SHADER_READ -> SHADER_WRITE
 // timestamp start (COMPUTE_SHADER) -> bind compute -> push constants -> vkCmdDispatch(64,1,1) -> timestamp end
-// RAW: compute ghi SSBO xong thì vertex shader mới được đọc.
+// RAW: compute ghi SSBO xong thì mesh/vertex shader mới được đọc.
 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, ...);  // SHADER_WRITE -> SHADER_READ
+                     particleConsumerStage, 0, ...);  // SHADER_WRITE -> SHADER_READ
 ```
 
 - Cả 2 barrier là `VkMemoryBarrier` (`srcAccessMask`/`dstAccessMask` `SHADER_WRITE` ↔
@@ -1064,7 +1120,10 @@ Particle summary: 16384 particles, 120 frames, 120 GPU timer samples, compute di
 
 (Frame 1 = 0.033 ms là outlier lúc pipeline vừa "nóng"; các frame sau ổn định 0.003–0.004 ms.)
 
-### Vẽ particle: instanced draw + additive blend
+### Vẽ particle (legacy fallback): instanced draw + additive blend
+
+(Đường vẽ mặc định từ Mở rộng 11 là task + mesh shader; phần này giữ pipeline `particle.vert`
+làm fallback `--legacy-particles` / GPU thiếu `VK_EXT_mesh_shader`.)
 
 `particle.vert`:
 
@@ -1130,7 +1189,7 @@ gl_Position = camera.viewProj * vec4(p.pos + corner * p.size, 0.0, 1.0);
 - Không có depth test/sort; additive blend + vẽ sau sprite đủ đẹp và đúng thứ tự hình ảnh.
 - Muốn tăng/giảm mật độ hoặc lực: sửa `kParticleCount` (CPU + log) và các hằng số
   `kAttract`, `kSwirl`, `kBurstForce`, `kBurstRadius`, `kMaxSpeed`, `kDamp*` trong
-  `particle.comp`; khẩu vị màu nằm trong `particle.vert`.
+  `particle.comp`; khẩu vị màu nằm trong `particle.mesh` (và `particle.vert` cho legacy).
 
 ---
 
@@ -1326,6 +1385,10 @@ recordCommandBuffer(frameIndex):
         particlePipeline_    + descriptorSets_[frameIndex] -> vkCmdDraw(4, 16384)          -- particle (không RT)
     end render pass
 ```
+
+(Từ Mở rộng 11: compute + TLAS vẫn ở primary/main thread; phần render pass nằm trong 2
+secondary command buffer của worker thread; particle dùng `vkCmdDrawMeshTasksEXT(1, 1, 1)`
+với barrier `COMPUTE -> MESH_SHADER_EXT`.)
 
 ### Kiểm chứng
 
@@ -1581,6 +1644,288 @@ MLP summary: 10 GPU dispatches (100.0 ms period), 40 enemy decisions (4 per batc
 
 ---
 
+## Mở rộng 11 — Mesh Shader (`VK_EXT_mesh_shader`) + ghi command buffer đa luồng
+
+Bước này thay pipeline vẽ particle instanced (`particle.vert` + `vkCmdDraw(4, 16384)`) bằng
+**task shader + mesh shader** (`VK_EXT_mesh_shader`) và chuyển việc ghi lệnh vẽ của render
+pass sang **2 worker thread** ghi secondary command buffer song song, trong khi vẫn giữ
+nguyên compute particle, bindless textures, ray query, MLP compute, FSM/AABB, resize, input,
+timestamp profiling và additive blend.
+
+### Bước 0 — Probe trước khi sửa code
+
+Probe độc lập (biên dịch bằng `g++` + `-lvulkan-1`, chạy trên RX 7600, validation bật) xác
+nhận:
+
+- GPU: **AMD Radeon RX 7600**, device API **1.4.367**, driver `0x8001a8`.
+- Device extension: **`VK_EXT_mesh_shader` có mặt** (`specVersion = 1`); `VK_NV_mesh_shader`
+  không có.
+- `VkPhysicalDeviceMeshShaderFeaturesEXT`: **`taskShader = 1`**, **`meshShader = 1`**,
+  `multiviewMeshShader = 1`, `primitiveFragmentShadingRateMeshShader = 1`,
+  `meshShaderQueries = 0`.
+- `VkPhysicalDeviceMeshShaderPropertiesEXT`: task invocations **1024**, task payload
+  **16384 B**, task shared memory **32768 B**, max task workgroup count
+  `[4294967295, 65535, 65535]`; mesh invocations **256**, max mesh workgroup count
+  `[65535, 65535, 65535]`, max output **256 đỉnh / 256 primitive / 8192 layer**, output
+  memory **32768 B**, output components **128**.
+- Queue family: family 0 có `queueCount = 8`, flags `0xf` (graphics + compute + transfer +
+  sparse), present hỗ trợ — đủ chỗ cho 2 worker command pool riêng.
+- Tạo `VkDevice` với `VK_EXT_mesh_shader` + `taskShader = 1` + `meshShader = 1`; load
+  `vkCmdDrawMeshTasksEXT` qua `vkGetDeviceProcAddr` thành công.
+- Tạo primary pool + **2 worker pool** trên graphics family 0, 2 worker thread ghi 4
+  secondary command buffer (2/worker) song song × 3 vòng, primary `vkCmdExecuteCommands`
+  trong render pass rồi submit lên family 0 + fence: **OK**, validation **0** message.
+
+Vì probe kết luận extension + feature + command pool đa luồng đều đủ, bước này triển khai
+đầy đủ task + mesh shader (không cần phương án "mesh tĩnh tối giản"); pipeline
+`particle.vert` cũ vẫn được giữ làm fallback (`--legacy-particles` hoặc GPU thiếu extension).
+
+### Task shader + mesh shader cho particle
+
+Hằng số CPU (`src/main.cpp`):
+
+```cpp
+constexpr uint32_t kParticleCount = 16384;
+constexpr uint32_t kParticleMeshInvocations = 64;   // 1 invocation = 1 particle = 4 đỉnh + 2 tam giác
+constexpr uint32_t kParticleMeshWorkgroups = kParticleCount / kParticleMeshInvocations;  // 256
+// 64 × 4 = 256 đỉnh, 64 × 2 = 128 tam giác / workgroup (RX 7600: max 256 / 256)
+```
+
+`shaders/particle.task` (1 task workgroup, 1 invocation):
+
+```glsl
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+taskPayloadSharedEXT uint payloadParticleCount;
+layout(push_constant) uniform ParticleMeshPushConstants {
+    uint particleCount;
+    uint workgroupCount;
+} pc;
+void main() {
+    payloadParticleCount = pc.particleCount;
+    EmitMeshTasksEXT(pc.workgroupCount, 1u, 1u);   // 256 mesh workgroup
+}
+```
+
+`shaders/particle.mesh` (64 invocation/workgroup, mỗi invocation đọc 1 particle từ SSBO):
+
+```glsl
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 256, max_primitives = 128) out;   // tổng của CẢ workgroup
+taskPayloadSharedEXT uint payloadParticleCount;
+layout(location = 0) out vec4 fragColor[];
+layout(location = 1) out vec2 fragUV[];
+void main() {
+    const uint base = gl_WorkGroupID.x * 64u;
+    const uint valid = min(64u, payloadParticleCount > base ? payloadParticleCount - base : 0u);
+    SetMeshOutputsEXT(valid * 4u, valid * 2u);     // uniform trong workgroup
+    const uint local = gl_LocalInvocationID.x;
+    if (local >= valid) return;
+    const Particle p = particleBuffer.particles[base + local];   // set 0, binding 2
+    // fade/boost/màu plasma-cyan→tím, ember-hổ phách→cam giống hệt particle.vert
+    const uint v = local * 4u;   // 4 đỉnh: (-1,-1) (1,-1) (1,1) (-1,1)
+    // gl_MeshVerticesEXT[v+i].gl_Position = camera.viewProj * vec4(p.pos + corner * p.size, 0, 1)
+    // fragUV[v+i] = corner; fragColor[v+i] = color;
+    gl_PrimitiveTriangleIndicesEXT[local * 2u + 0u] = uvec3(v, v + 1u, v + 2u);
+    gl_PrimitiveTriangleIndicesEXT[local * 2u + 1u] = uvec3(v, v + 2u, v + 3u);
+}
+```
+
+- `particle.frag` giữ nguyên (đĩa sáng thủ tục từ `fragUV`, additive blend `ONE, ONE`),
+  không cần sửa vì mesh shader xuất đúng `location 0` (`fragColor`) và `location 1` (`fragUV`).
+- **Không vertex buffer, không instancing**: mỗi invocation tự sinh 4 đỉnh + 2 tam giác từ
+  particle trong SSBO; workgroup cuối xử lý `valid` (chống đọc quá `particleCount` nếu số
+  particle không chia hết cho 64 — hiện `static_assert` bắt buộc chia hết).
+- **Pipeline** (`createParticlePipeline()`):
+  - 3 stage: `VK_SHADER_STAGE_TASK_BIT_EXT` (`particle.task.spv`),
+    `VK_SHADER_STAGE_MESH_BIT_EXT` (`particle.mesh.spv`), `VK_SHADER_STAGE_FRAGMENT_BIT`
+    (`particle.frag.spv`).
+  - Pipeline layout giữ `descriptorSetLayout_`, thêm push constant range
+    `VK_SHADER_STAGE_TASK_BIT_EXT`, offset 0, size `sizeof(ParticleMeshPushConstants)` = **8 byte**
+    (`particleCount`, `workgroupCount`); legacy layout không có range này.
+  - `TRIANGLE_LIST`, không vertex input, cull none, dynamic `VIEWPORT + SCISSOR`, additive
+    blend y như cũ, `renderPass_` + subpass 0.
+  - Descriptor set layout: binding 0 (camera UBO) thêm `VK_SHADER_STAGE_MESH_BIT_EXT`
+    (`VERTEX | FRAGMENT | MESH`), binding 2 (particle SSBO) thêm `MESH_BIT_EXT`
+    (`VERTEX | COMPUTE | MESH`).
+- **Vẽ** (trong secondary của worker 1):
+  ```cpp
+  const ParticleMeshPushConstants particlePush{kParticleCount, kParticleMeshWorkgroups};
+  vkCmdPushConstants(cmd, particlePipelineLayout_, VK_SHADER_STAGE_TASK_BIT_EXT, 0,
+                     sizeof(particlePush), &particlePush);
+  cmdDrawMeshTasks_(cmd, 1, 1, 1);   // 1 task workgroup -> 256 mesh workgroup
+  ```
+  `cmdDrawMeshTasks_` là `PFN_vkCmdDrawMeshTasksEXT` load một lần sau `vkCreateDevice`.
+- **Đồng bộ**: `particleConsumerStage = useMeshParticles_ ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT
+  : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT` dùng cho cả barrier WAR (`consumer → COMPUTE`) và
+  RAW (`COMPUTE → consumer`) quanh `vkCmdDispatch` của `particle.comp`; timestamp queries
+  không đổi.
+- **Fallback**: `--legacy-particles` (hoặc GPU thiếu extension / `taskShader` / `meshShader`)
+  dùng lại pipeline `particle.vert` + `vkCmdDraw(4, kParticleCount)`; log nói rõ
+  `Mesh shader summary: INACTIVE ...`, không bao giờ báo ACTIVE khi chưa tạo được pipeline mesh.
+
+### Ghi command buffer đa luồng (2 worker thread + secondary command buffer)
+
+- **Tài nguyên worker** (`struct RecordingWorker`): 1 `VkCommandPool` riêng (cờ
+  `RESET_COMMAND_BUFFER_BIT`, queue family = graphics family 0), `kMaxFramesInFlight = 2`
+  secondary command buffer (`VK_COMMAND_BUFFER_LEVEL_SECONDARY`), 1 `std::thread` persistent,
+  `std::mutex` + `std::condition_variable`, generation counter, `done`, `std::exception_ptr`.
+  Tổng cộng **2 worker thread, 2 pool, 4 secondary** (2 worker × 2 frame slot).
+- **Chia việc**:
+  - Worker 0 (`secondary[0]`): set viewport + scissor → bind `backgroundPipeline_` + draw 3
+    đỉnh sàn RT → bind `graphicsPipeline_` + vertex/index/descriptor + push 96 byte cho
+    `entities_[0..2]` (player + enemy[1] + enemy[2]).
+  - Worker 1 (`secondary[1]`): set viewport + scissor → bind `graphicsPipeline_` + push cho
+    `entities_[3..5]` (enemy[3] + enemy[4] + object) → bind `particlePipeline_` + push task
+    constant + `vkCmdDrawMeshTasksEXT(1, 1, 1)` (legacy: `vkCmdDraw(4, 16384)`).
+  - Main thread (primary): barrier + compute particle + timestamp + barrier + MLP fence poll
+    + TLAS instance update/build + barrier, **song song** với 2 worker.
+- **Đồng bộ CPU**: mỗi frame `render()` gọi `dispatchRecordingWorkers(imageIndex, frameIndex)`
+  (bump generation + notify 2 worker) ngay trước khi record primary; primary gọi
+  `waitForRecordingWorkers()` trước `vkCmdBeginRenderPass`, gom lỗi worker (nếu có) bằng
+  `std::rethrow_exception`, rồi:
+  ```cpp
+  vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+  vkCmdExecuteCommands(cmd, 2, secondaries.data());   // worker 0 rồi worker 1
+  vkCmdEndRenderPass(cmd);
+  ```
+  Thứ tự thực thi vẫn là background → sprites → particles; không dùng
+  `VK_SUBPASS_CONTENTS_INLINE` trong subpass này.
+- **Secondary inheritance**: `renderPass_`, `subpass = 0`, `framebuffer =
+  swapchainFramebuffers_[imageIndex]`, cờ `ONE_TIME_SUBMIT | RENDER_PASS_CONTINUE`; viewport
+  + scissor nhận qua dynamic state **trong từng secondary** (không kế thừa từ primary).
+- **An toàn đa luồng / resize / cleanup**:
+  - Mỗi pool chỉ được worker thread của nó reset/ghi; `vkWaitForFences` trên slot
+    `frameIndex` (đầu `render()`) bảo đảm primary cũ (execute secondary đó) đã xong trước khi
+    worker reset lại secondary cho slot mới.
+  - `entities_`, `swapchainExtent_`, `descriptorSets_`, pipeline... chỉ đọc trong lúc worker
+    ghi; main thread chỉ sửa `entities_` (trong `updateGame`) khi worker đang rảnh (đã chờ
+    bằng `waitForRecordingWorkers` ở frame trước).
+  - `recreateSwapchain()` chạy sau `vkQueuePresentKHR` khi worker đã xong nên không có race;
+    `cleanupSwapchain()` + `createParticlePipeline()` tạo lại pipeline mesh/legacy gắn với
+    `renderPass_` mới; pool/secondary/thread giữ nguyên.
+  - `cleanup()` gọi `shutdownRecordingWorkers()` (set `stop`, notify, `join`) **trước khi**
+    `vkDestroyCommandPool` và trước khi hủy pipeline/render pass.
+  - Chỉ main thread gọi `vkQueueSubmit` (1 lần/frame trên `graphicsQueue_`); worker không
+    chạm queue hay swapchain.
+- **Log khởi động** (ví dụ):
+  ```
+  Mesh shader support (VK_EXT_mesh_shader):
+    VK_EXT_mesh_shader                   = 1
+    taskShader (feature)                 = 1
+    meshShader (feature)                 = 1
+    ...
+    -> taskShader + meshShader available: particle.task + particle.mesh pipeline ENABLED.
+  Mesh shader function via vkGetDeviceProcAddr:
+    vkCmdDrawMeshTasksEXT = loaded
+  Particle TASK+MESH graphics pipeline created (VK_EXT_mesh_shader: particle.task -> 256 mesh workgroups x 64 invocations, 4 vertices + 2 triangles per particle from SSBO, vkCmdDrawMeshTasksEXT(1,1,1), additive blend).
+  Multi-thread command buffer recording (secondary command buffers):
+    worker 0: own command pool (graphics family 0) + 2 secondary command buffer(s) (one per frame in flight)
+    worker 1: own command pool (graphics family 0) + 2 secondary command buffer(s) (one per frame in flight)
+    2 worker threads started: worker 0 records the ray-traced background + entities[0..2], worker 1 records entities[3..5] + the particle task/mesh draw; ...
+  ```
+- **Log tổng kết** (ví dụ `run.bat --frames 120`):
+  ```
+  Particle summary: 16384 particles, 120 frames, 120 GPU timer samples, compute dispatch avg 0.003 ms (min 0.003 ms, max 0.008 ms); wall 0.990 s = 121.2 FPS.
+  Mesh shader summary: ACTIVE (VK_EXT_mesh_shader task + mesh): 256 mesh workgroups x 64 invocations, 65536 mesh vertices + 32768 triangles per frame; no instanced particle.vert draw.
+  Recording summary: 2 worker threads, 2 dedicated command pools (graphics family 0), 4 secondary command buffers; 240 secondary recordings in 120 frames (2/frame in parallel), avg parallel window 0.332 ms (includes main-thread compute/TLAS + worker recording); secondaries executed by the primary and submitted once per frame on the graphics queue.
+  MLP summary: 10 GPU dispatches (100.0 ms period), 40 enemy decisions (4 per batch), inference avg 0.0103 ms (min 0.0081 ms, max 0.0222 ms); MLP state changes 1, FSM fallbacks 0, agreement with FSM reference 40/40 (100.0%).
+  ```
+
+### Lỗi gặp phải khi tích hợp (và cách sửa)
+
+1. **`OpExecutionMode LocalSizeId is used but maintenance4 feature was not enabled`**
+   (validation ERROR ở `vkCreateShaderModule` cho cả task + mesh): glslc `--target-env=vulkan1.3`
+   phát SPIR-V 1.6 với `OpExecutionModeId LocalSizeId`; pipeline không bật `maintenance4`.
+   → compile `particle.task` / `particle.mesh` bằng `--target-env=vulkan1.2` (SPIR-V 1.5,
+   `OpExecutionMode LocalSize 64 1 1` / `1 1 1`, vẫn có `OpCapability MeshShadingEXT` +
+   `OpExtension "SPV_EXT_mesh_shader"`).
+2. **`descriptor [Set 0, Binding 2/0] ... stageFlags was VERTEX|COMPUTE (or VERTEX|FRAGMENT)`**:
+   `particle.mesh` đọc UBO camera (binding 0) và particle SSBO (binding 2) nên
+   `createDescriptorSetLayout()` phải thêm `VK_SHADER_STAGE_MESH_BIT_EXT` vào stageFlags
+   của binding 0 và 2 khi `useMeshParticles_` (binding 1 texture + binding 3 TLAS vẫn
+   fragment-only).
+3. **`FATAL: vkQueueSubmit failed (VkResult = -4)` (VK_ERROR_DEVICE_LOST)** ở lần chạy đầu:
+   shader khai báo `layout(triangles, max_vertices = 4, max_primitives = 2)` (tưởng là
+   per-invocation) nhưng đây là **tổng output của cả workgroup**; 64 invocation ghi 256 đỉnh /
+   128 tam giác vượt giới hạn khai báo → device lost (validation không bắt được vì là lỗi
+   runtime của shader). → sửa thành `max_vertices = 256, max_primitives = 128`; từ đó
+   0 validation, không còn device lost.
+
+### Kiểm chứng
+
+- `build.bat` (clean, xoá `build/`): configure + build **14/14** target, **0 warning**, **0
+  error** (GCC 16.2 `-Wall -Wextra`); **10** shader SPIR-V được compile + copy cạnh exe
+  (`sprite.vert/frag`, `background.vert/frag`, `particle.comp/vert/frag/task/mesh`,
+  `mlp.comp`).
+- `run.bat --frames 120`: exit 0, **0** dòng `[Vulkan WARNING/ERROR]`, stderr rỗng; log có
+  `Mesh shader support` (`VK_EXT_mesh_shader = 1`, `taskShader = 1`, `meshShader = 1`,
+  `maxMeshWorkGroupInvocations = 256`, `maxMeshOutputVertices = 256`,
+  `maxMeshOutputPrimitives = 256`), `vkCmdDrawMeshTasksEXT = loaded`,
+  `Particle TASK+MESH graphics pipeline created ...`, `2 worker threads started ...`;
+  120 dòng `[Particles]` với dispatch **avg 0.003 ms** (min 0.003, max 0.008); tổng kết
+  **121.2 FPS** (0.990 s — không tụt so với baseline bước 7: 120.7–121.2 FPS); `Mesh shader
+  summary: ACTIVE ...` (256 mesh workgroup × 64 invocation, 65536 đỉnh + 32768 tam giác);
+  `Recording summary`: 2 worker, 2 pool, 4 secondary, 240 lần record trong 120 frame, avg
+  parallel window **0.332 ms**; MLP 10 dispatch / 40 decision, inference avg 0.0103 ms,
+  fallback 0, agreement 40/40 (100 %).
+- **A/B FPS 600 frame** (cùng cửa sổ, không chụp ảnh):
+  - Mesh (mặc định): 600 frame / 5.002 s = **120.0 FPS**, 0 validation, 1200 secondary
+    recordings, avg window 0.352 ms, MLP 200 decision / fallback 0 / agreement 198/200.
+  - Legacy (`--legacy-particles`): 600 frame / 4.996 s = **120.1 FPS**, 0 validation,
+    `Mesh shader summary: INACTIVE (legacy particle.vert instanced draw, 16384 quads/frame;
+    --legacy-particles)`, avg window 0.327 ms, MLP agreement 200/200.
+  → FPS không đổi (cả hai cùng bị khóa vsync); chi phí mesh shader không làm giảm hiệu năng
+  so với instanced draw.
+- **Resize live** (`--frames 700`, mesh): đổi kích thước cửa sổ 2 lần khi đang chạy
+  (`1000×640` → `1400×860`), log `Swapchain recreated for 984x601`, `Swapchain recreated for
+  1384x821` (2 lần), **0** validation, 700 frame / 6.004 s = 116.6 FPS (thấp hơn nhẹ vì
+  script chụp ảnh màn hình trong lúc chạy), 1400 secondary recordings, 4 MLP state changes,
+  fallback 0, agreement 240/240; ảnh chụp sau resize xác nhận viewport/scissor mới được ghi
+  đúng trong secondary (particle + sprite + sàn RT phủ kín cửa sổ mới, không lệch vị trí).
+  Legacy resize (`--frames 400 --legacy-particles`): 0 validation, `Swapchain recreated`
+  2 lần, 112.7 FPS (cùng overhead chụp ảnh), `Mesh shader summary: INACTIVE ...`.
+- **So sánh ảnh mesh vs legacy** (1440×810, cùng kịch bản): ảnh chụp `mesh` và `legacy`
+  giống nhau về bố cục/màu/particle (plasma cyan→tím, ember cam, additive sáng cộng lên
+  sprite + sàn RT, 4 texture bindless, nhãn GUARD/CHASE/OBSTACLE) — mesh shader thay thế
+  đúng hình ảnh của instanced draw.
+- **Visual test 3000 frame** (kịch bản WASD + chụp 7 ảnh như bước 7, đường mesh): **0**
+  validation, stderr rỗng; 3000 frame / 25.078 s = **119.6 FPS**; MLP 251 dispatch / 1004
+  decision, inference avg 0.0094 ms, fallback **0**, agreement **1004/1004 (100 %)**;
+  **14** lần đổi trạng thái đúng chuỗi FSM cũ, **3 `Hit:`** (`player-enemy[2]`,
+  `player-enemy[3]`, `player-enemy[2]`); particle avg 0.004 ms; 6000 secondary recordings.
+  Ảnh `attack` xác nhận enemy[2] đỏ áp sát player, particle + bóng RT + nền vẫn vẽ đúng.
+- `run.bat --frames 120 --fsm`: 0 validation, 0.999 s = **120.1 FPS**, log
+  `[FSM] enemy[1]: Idle -> Patrol (dist=1.2523)`; mesh vẫn ACTIVE (task + mesh chạy độc lập với
+  MLP/FSM).
+- `run.bat --help`: in thêm `--legacy-particles`.
+
+### Ghi chú / giới hạn
+
+- `max_vertices` / `max_primitives` trong `layout(triangles, ...)` là **tổng output của cả
+  mesh workgroup**; 64 invocation × (4 đỉnh, 2 tam giác) = 256 / 128, nằm dưới giới hạn RX 7600
+  (256 / 256). Nếu tăng `kParticleMeshInvocations` phải kiểm tra lại 2 giới hạn này
+  (`static_assert` trong `main.cpp` đã chặn sẵn ở 256/256).
+- `kParticleCount` phải chia hết cho `kParticleMeshInvocations` (hiện 16384 / 64 = 256 mesh
+  workgroup); mesh shader vẫn có nhánh `valid` cho workgroup cuối nếu cần đổi sang số không
+  chia hết (khi đó bỏ `static_assert` tương ứng và tăng `kParticleMeshWorkgroups` lên phép
+  chia trần).
+- Mesh shader ở đây chỉ dùng cho particle (đàn 16384 quad); 6 sprite vẫn dùng pipeline
+  vertex/index cổ điển vì cần vertex buffer + push constant model/tint/textureIndex + ray
+  query trong fragment.
+- Ghi đa luồng: 2 worker chỉ record secondary command buffer; `vkQueueSubmit` vẫn ở main
+  thread, 1 submit/frame trên graphics family 0 (đúng yêu cầu external synchronization của
+  Vulkan). Cửa sổ ghi song song trung bình ~0.33 ms chủ yếu do phần main thread (compute +
+  TLAS), nên lợi ích CPU của đa luồng ở đây là cấu trúc đúng chuẩn + trải việc record lệnh
+  vẽ, không phải tăng FPS (FPS bị khóa bởi vsync/GPU).
+- Chưa bật `maintenance4`: task/mesh compile bằng `--target-env=vulkan1.2` (SPIR-V 1.5);
+  các shader khác vẫn `--target-env=vulkan1.3` như cũ.
+- Trên GPU không có `VK_EXT_mesh_shader` (hoặc thiếu `taskShader`/`meshShader`), app không
+  ném lỗi mà tự fallback legacy và log `Mesh shader summary: INACTIVE ...` — đúng tinh thần
+  "không giả vờ hỗ trợ".
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:
@@ -1619,4 +1964,10 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 | Muốn chạy lại hành vi FSM thuần (bước 4–6) | `run.bat --fsm` (hoặc `.\build\vulkan_and_game.exe --fsm`): MLP không dispatch, log `[FSM]` và `MLP summary: disabled ...` |
 | Train lại MLP / đổi kiến trúc | Sửa `tools/train_enemy_mlp.py` (kiến trúc, dữ liệu, target), chạy `python tools/train_enemy_mlp.py` → copy 684 số trong `tools/enemy_mlp_weights.txt` vào `kMlpWeights` (`src/main.cpp`, đúng thứ tự W1[24][8] neuron-major, b1[24], W2[16][24], b2[16], W3[4][16], b3[4]); nếu đổi kích thước layer phải sửa thêm hằng số + offset trong `mlp.comp` và `main.cpp` |
 | `Asset not found: shaders/mlp.comp.spv` | Build lại bằng `build.bat` để CMake compile + copy `mlp.comp.spv` cạnh exe |
+| `Asset not found: shaders/particle.task.spv` / `particle.mesh.spv` | Build lại bằng `build.bat` để CMake compile + copy 2 shader mesh/task cạnh exe |
+| Validation ERROR `OpExecutionMode LocalSizeId is used but maintenance4 feature was not enabled` | glslc `--target-env=vulkan1.3` phát SPIR-V 1.6 `LocalSizeId` cho task/mesh; compile `particle.task`/`particle.mesh` bằng `--target-env=vulkan1.2` (SPIR-V 1.5, `OpExecutionMode LocalSize`) như `CMakeLists.txt` |
+| Validation ERROR `descriptor [Set 0, Binding 0/2] ... stageFlags was VERTEX\|FRAGMENT (or VERTEX\|COMPUTE)` | Thêm `VK_SHADER_STAGE_MESH_BIT_EXT` vào `stageFlags` của binding 0 (camera UBO) và binding 2 (particle SSBO) trong `createDescriptorSetLayout()` khi `useMeshParticles_` |
+| `FATAL: vkQueueSubmit failed (VkResult = -4)` (device lost) khi mới bật mesh particle | `layout(triangles, max_vertices = ..., max_primitives = ...)` là **tổng output của cả workgroup** (không phải mỗi invocation); 64 invocation × 4 đỉnh/2 tam giác cần `max_vertices = 256, max_primitives = 128` |
+| Muốn so sánh mesh shader với instanced draw cũ | `run.bat --legacy-particles` (log `Mesh shader summary: INACTIVE ...`); bỏ cờ để dùng task+mesh (mặc định) |
+| Log `Mesh shader summary: INACTIVE ... (mesh shader unsupported)` | GPU/driver không có `VK_EXT_mesh_shader` hoặc thiếu feature `taskShader`/`meshShader`; app tự fallback `particle.vert` (không giả vờ bật mesh) |
 | Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |

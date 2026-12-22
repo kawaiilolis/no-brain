@@ -1,0 +1,97 @@
+#version 450
+
+// Step 8 (VK_EXT_mesh_shader): mesh shader for the particles.
+// Replaces the instanced particle.vert quad draw. The task shader launches
+// kParticleMeshWorkgroups (= 256) mesh workgroups of 64 invocations; each
+// invocation reads one particle from the SSBO (set 0, binding 2, updated by
+// particle.comp earlier in the frame) and emits a quad = 4 vertices + 2
+// triangles. 64 invocations * 4 vertices = 256 vertices, 64 * 2 = 128 triangles,
+// well within the RX 7600 mesh output limits (256 vertices / 256 primitives).
+// max_vertices / max_primitives are the TOTAL output budget of the whole mesh
+// workgroup (not per invocation), so 256 vertices and 128 triangles are declared.
+// The fragment shader particle.frag is unchanged (same color + additive blend).
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 256, max_primitives = 128) out;
+
+struct Particle {
+    vec2 pos;
+    vec2 vel;
+    float life;
+    float seed;
+    float size;
+    float type;
+};
+
+layout(set = 0, binding = 0) uniform CameraUBO {
+    mat4 viewProj;
+    vec4 light;  // orbiting RT light (unused here, keeps the 80-byte block layout)
+} camera;
+
+layout(std430, set = 0, binding = 2) readonly buffer ParticleBuffer {
+    Particle particles[];
+} particleBuffer;
+
+// Payload written by particle.task (same declaration in both stages).
+taskPayloadSharedEXT uint payloadParticleCount;
+
+// Per-vertex outputs consumed by particle.frag (locations 0 and 1).
+layout(location = 0) out vec4 fragColor[];
+layout(location = 1) out vec2 fragUV[];
+
+void main() {
+    const uint base = gl_WorkGroupID.x * 64u;
+    const uint remaining = (payloadParticleCount > base) ? (payloadParticleCount - base) : 0u;
+    const uint valid = min(64u, remaining);
+
+    // Uniform across the workgroup (depends only on workgroup ID + payload).
+    // Handles a partial final workgroup without out-of-range SSBO reads.
+    SetMeshOutputsEXT(valid * 4u, valid * 2u);
+
+    const uint local = gl_LocalInvocationID.x;
+    if (local >= valid) {
+        return;
+    }
+
+    const uint particleIndex = base + local;
+    const Particle p = particleBuffer.particles[particleIndex];
+
+    // Fragment inputs are identical to the old particle.vert:
+    // fade out as life runs out; burst particles (high speed) glow a bit brighter.
+    const float fade = smoothstep(0.0, 0.55, p.life);
+    const float boost = 0.85 + 0.35 * clamp(length(p.vel) * 0.6, 0.0, 1.0);
+
+    vec4 color;
+    if (p.type < 0.5) {
+        // Plasma attracted to the player: cyan -> violet.
+        const vec3 cool = mix(vec3(0.22, 0.72, 1.00), vec3(0.62, 0.42, 1.00), p.seed);
+        color = vec4(cool, 0.42 * fade * boost);
+    } else {
+        // Drifting embers: amber -> orange.
+        const vec3 warm = mix(vec3(1.00, 0.70, 0.24), vec3(1.00, 0.36, 0.12), p.seed);
+        color = vec4(warm, 0.40 * fade * boost);
+    }
+
+    // This invocation owns vertices [v, v+4) and triangles [local*2, local*2+2).
+    const uint v = local * 4u;
+    const uint pr = local * 2u;
+
+    const vec2 corners[4] = vec2[4](
+        vec2(-1.0, -1.0),
+        vec2( 1.0, -1.0),
+        vec2( 1.0,  1.0),
+        vec2(-1.0,  1.0));
+
+    for (uint i = 0u; i < 4u; ++i) {
+        const vec2 corner = corners[i];
+        const vec2 world = p.pos + corner * p.size;
+        gl_MeshVerticesEXT[v + i].gl_Position = camera.viewProj * vec4(world, 0.0, 1.0);
+        fragUV[v + i] = corner;
+        fragColor[v + i] = color;
+    }
+
+    // Two triangles cover the same quad as the old triangle strip; culling is off.
+    gl_PrimitiveTriangleIndicesEXT[pr + 0u] = uvec3(v + 0u, v + 1u, v + 2u);
+    gl_PrimitiveTriangleIndicesEXT[pr + 1u] = uvec3(v + 0u, v + 2u, v + 3u);
+}

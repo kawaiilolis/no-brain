@@ -1,0 +1,23 @@
+#version 450
+
+// Step 8 (VK_EXT_mesh_shader): task shader for the particle draw.
+// One task workgroup (1 invocation) is launched by vkCmdDrawMeshTasksEXT(1,1,1).
+// It reads the particle count / mesh workgroup count from push constants, puts
+// the particle count into the task payload and launches the mesh workgroups with
+// EmitMeshTasksEXT. No vertex buffer, no instancing: the mesh shader expands the
+// particles from the SSBO (set 0, binding 2) into quads.
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+taskPayloadSharedEXT uint payloadParticleCount;
+
+layout(push_constant) uniform ParticleMeshPushConstants {
+    uint particleCount;
+    uint workgroupCount;
+} pc;
+
+void main() {
+    payloadParticleCount = pc.particleCount;
+    EmitMeshTasksEXT(pc.workgroupCount, 1u, 1u);
+}

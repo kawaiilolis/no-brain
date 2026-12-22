@@ -40,6 +40,19 @@
 //                                       weights fixed in C++ -> SSBO; launched ~10 Hz, async
 //                                       fence + staging readback; argmax drives enemy state,
 //                                       C++ FSM stays as reference + fallback (--fsm)
+//   * mesh + task shader particles   -> VK_EXT_mesh_shader: particle.task emits 256 mesh
+//                                       workgroups, particle.mesh expands 64 particles per
+//                                       workgroup from the SSBO into quads (4 vertices +
+//                                       2 triangles each), particle.frag + additive blend
+//                                       unchanged; vkCmdDrawMeshTasksEXT replaces the
+//                                       instanced particle.vert draw (--legacy-particles keeps
+//                                       the old pipeline as A/B fallback)
+//   * multi-thread command recording -> 2 worker threads with their own command pools record
+//                                       secondary command buffers (background + sprite range
+//                                       on worker 0, sprite range + particle mesh draw on
+//                                       worker 1) while main records compute + TLAS in the
+//                                       primary buffer; primary executes both secondaries in
+//                                       the render pass, one submit on the graphics queue
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -49,22 +62,27 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "stb_image.h"
@@ -119,6 +137,27 @@ constexpr uint32_t kParticleCount = 16384;
 constexpr uint32_t kParticleWorkgroupSize = 256;
 constexpr uint32_t kParticleWorkgroups =
     (kParticleCount + kParticleWorkgroupSize - 1) / kParticleWorkgroupSize;
+
+// Step 8 (VK_EXT_mesh_shader): mesh shader particle budget. One invocation emits
+// one particle quad (4 vertices, 2 triangles); 64 invocations -> 256 vertices and
+// 128 triangles per workgroup (RX 7600 limits: 256 mesh output vertices and 256
+// mesh output primitives). The task shader launches kParticleMeshWorkgroups mesh
+// workgroups from a single task workgroup.
+constexpr uint32_t kParticleMeshInvocations = 64;
+constexpr uint32_t kParticleMeshWorkgroups =
+    (kParticleCount + kParticleMeshInvocations - 1) / kParticleMeshInvocations;
+static_assert(kParticleCount % kParticleMeshInvocations == 0,
+              "particle count must be a multiple of the mesh shader workgroup size");
+static_assert(kParticleMeshInvocations * 4 <= 256 &&
+                  kParticleMeshInvocations * 2 <= 256,
+              "64 particles/workgroup must fit 256 mesh output vertices and 256 primitives");
+
+// Step 8 (multi-thread recording): 2 worker threads own one command pool each
+// and record one secondary command buffer per worker and frame in flight.
+constexpr uint32_t kRecordingWorkerCount = 2;
+constexpr size_t kRecordingEntitySplit = 3;  // worker 0: entities[0..2], worker 1: [3..5]
+static_assert(kRecordingWorkerCount == 2, "entity split assumes exactly two workers");
+static_assert(kRecordingEntitySplit * 2 == 6, "expected 6 entities (1 player + 4 enemies + 1 object)");
 constexpr uint32_t kMaxAttackSources = 4;  // the 4 FSM enemies (entities_[1..4])
 
 // Ray tracing (step 6): VK_KHR_ray_query, exactly one ray per fragment, inline
@@ -491,6 +530,19 @@ static_assert(alignof(ComputePushConstants) == 16, "Compute push constants must 
 static_assert(offsetof(ComputePushConstants, bounds) == 16, "bounds must be at offset 16");
 static_assert(offsetof(ComputePushConstants, attacks) == 32, "attacks must be at offset 32");
 
+// Step 8: push constants for particle.task (8 bytes). The task shader copies
+// particleCount into the task payload and emits workgroupCount mesh workgroups
+// with EmitMeshTasksEXT(workgroupCount, 1, 1); vkCmdDrawMeshTasksEXT itself only
+// launches 1 task workgroup.
+struct ParticleMeshPushConstants {
+    uint32_t particleCount;   // offset 0
+    uint32_t workgroupCount;  // offset 4
+};
+static_assert(sizeof(ParticleMeshPushConstants) == 8,
+              "ParticleMeshPushConstants must be 2 * uint32_t = 8 bytes");
+static_assert(offsetof(ParticleMeshPushConstants, workgroupCount) == 4,
+              "workgroupCount must be at offset 4");
+
 // Enemy MLP (step 7) per-enemy input/output slot (std430, 64 bytes, 16-byte
 // aligned). CPU writes inputA/inputB, mlp.comp writes prob/action, then the
 // whole array is copied to a host-visible staging buffer for readback.
@@ -797,8 +849,10 @@ struct SwapchainSupportDetails {
 
 class VulkanApp {
 public:
-    explicit VulkanApp(int maxFrames, bool mlpEnabled)
-        : maxFrames_(maxFrames), mlpEnabled_(mlpEnabled) {}
+    explicit VulkanApp(int maxFrames, bool mlpEnabled, bool forceLegacyParticles)
+        : maxFrames_(maxFrames),
+          mlpEnabled_(mlpEnabled),
+          forceLegacyParticles_(forceLegacyParticles) {}
 
     void run() {
         try {
@@ -871,6 +925,7 @@ private:
         createMlpDescriptorSet();
         createTimestampQueryPool();
         createCommandBuffers();
+        createRecordingWorkers();  // per-worker command pools + secondary command buffers + threads
         createSyncObjects();
     }
 
@@ -1143,9 +1198,12 @@ private:
         // descriptor arrays (unused slots stay unbound).
         // Ray tracing (ray query) needs VK_KHR_acceleration_structure +
         // VK_KHR_ray_query + bufferDeviceAddress + deferred host operations.
+        VkPhysicalDeviceMeshShaderFeaturesEXT supportedMesh{};
+        supportedMesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
         VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAs{};
         supportedAs.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        supportedAs.pNext = &supportedMesh;
         VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{};
         supportedRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
         supportedRq.pNext = &supportedAs;
@@ -1220,10 +1278,84 @@ private:
                 "requirements");
         }
 
+        // Step 8: probe VK_EXT_mesh_shader (taskShader + meshShader are both
+        // required for the particle task/mesh pipeline). If the extension or a
+        // feature is missing, fall back to the legacy particle.vert instanced
+        // pipeline instead of pretending mesh shaders are active.
+        const bool meshExtension =
+            deviceExtensionSupported(physicalDevice_, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        VkPhysicalDeviceMeshShaderPropertiesEXT meshProps{};
+        meshProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 meshDeviceProps{};
+        meshDeviceProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        meshDeviceProps.pNext = &meshProps;
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &meshDeviceProps);
+
+        meshShaderAvailable_ = meshExtension && supportedMesh.taskShader &&
+                               supportedMesh.meshShader;
+        useMeshParticles_ = meshShaderAvailable_ && !forceLegacyParticles_;
+        std::cout << "\nMesh shader support (VK_EXT_mesh_shader):\n"
+                  << "  VK_EXT_mesh_shader                   = " << meshExtension << "\n"
+                  << "  taskShader (feature)                 = " << supportedMesh.taskShader << "\n"
+                  << "  meshShader (feature)                 = " << supportedMesh.meshShader << "\n"
+                  << "  multiviewMeshShader                  = "
+                  << supportedMesh.multiviewMeshShader << "\n"
+                  << "  primitiveFragmentShadingRateMeshShader = "
+                  << supportedMesh.primitiveFragmentShadingRateMeshShader << "\n"
+                  << "  meshShaderQueries                    = " << supportedMesh.meshShaderQueries
+                  << "\n"
+                  << "  maxTaskWorkGroupInvocations          = "
+                  << meshProps.maxTaskWorkGroupInvocations << "\n"
+                  << "  maxTaskWorkGroupCount                = ["
+                  << meshProps.maxTaskWorkGroupCount[0] << ", "
+                  << meshProps.maxTaskWorkGroupCount[1] << ", "
+                  << meshProps.maxTaskWorkGroupCount[2] << "]\n"
+                  << "  maxTaskPayloadSize                   = " << meshProps.maxTaskPayloadSize
+                  << " bytes\n"
+                  << "  maxMeshWorkGroupInvocations          = "
+                  << meshProps.maxMeshWorkGroupInvocations << "\n"
+                  << "  maxMeshOutputVertices                = " << meshProps.maxMeshOutputVertices
+                  << "\n"
+                  << "  maxMeshOutputPrimitives              = "
+                  << meshProps.maxMeshOutputPrimitives << "\n"
+                  << "  maxMeshOutputMemorySize              = "
+                  << meshProps.maxMeshOutputMemorySize << " bytes\n"
+                  << "  maxMeshPayloadAndSharedMemorySize    = "
+                  << meshProps.maxMeshPayloadAndSharedMemorySize << " bytes\n"
+                  << "  particle budget                      = 1 task workgroup -> "
+                  << kParticleMeshWorkgroups << " mesh workgroups, "
+                  << kParticleMeshInvocations << " invocations x 4 vertices = "
+                  << (kParticleMeshInvocations * 4) << " vertices, "
+                  << (kParticleMeshInvocations * 2) << " triangles per workgroup\n";
+        if (useMeshParticles_) {
+            std::cout << "  -> taskShader + meshShader available: particle.task + "
+                         "particle.mesh pipeline ENABLED.\n";
+            if (meshProps.maxMeshWorkGroupInvocations < kParticleMeshInvocations ||
+                meshProps.maxMeshOutputVertices < kParticleMeshInvocations * 4 ||
+                meshProps.maxMeshOutputPrimitives < kParticleMeshInvocations * 2) {
+                throw std::runtime_error(
+                    "VK_EXT_mesh_shader limits are too small for the particle mesh pipeline");
+            }
+        } else if (!meshShaderAvailable_) {
+            std::cout << "  -> taskShader/meshShader not available: falling back to the legacy "
+                         "particle.vert instanced quad pipeline.\n";
+        } else {
+            std::cout << "  -> available, but --legacy-particles requested: using the legacy "
+                         "particle.vert instanced quad pipeline.\n";
+        }
+
+        VkPhysicalDeviceMeshShaderFeaturesEXT enabledMesh{};
+        enabledMesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        if (useMeshParticles_) {
+            enabledMesh.taskShader = VK_TRUE;
+            enabledMesh.meshShader = VK_TRUE;
+        }
+
         VkPhysicalDeviceAccelerationStructureFeaturesKHR enabledAs{};
         enabledAs.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
         enabledAs.accelerationStructure = VK_TRUE;
+        enabledAs.pNext = useMeshParticles_ ? &enabledMesh : nullptr;
 
         VkPhysicalDeviceRayQueryFeaturesKHR enabledRq{};
         enabledRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
@@ -1243,13 +1375,16 @@ private:
         enabledFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         enabledFeatures.pNext = &enabled12;
 
-        const char* deviceExtensions[] = {
+        std::vector<const char*> deviceExtensions = {
             VK_KHR_SWAPCHAIN_EXTENSION_NAME,
             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
             VK_KHR_RAY_QUERY_EXTENSION_NAME,
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
             VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
         };
+        if (useMeshParticles_) {
+            deviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        }
 
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1259,8 +1394,8 @@ private:
         createInfo.pQueueCreateInfos = queueCreateInfos.data();
         createInfo.pEnabledFeatures = nullptr;  // features are passed via enabledFeatures
         createInfo.enabledExtensionCount =
-            static_cast<uint32_t>(std::size(deviceExtensions));
-        createInfo.ppEnabledExtensionNames = deviceExtensions;
+            static_cast<uint32_t>(deviceExtensions.size());
+        createInfo.ppEnabledExtensionNames = deviceExtensions.data();
 
         check(vkCreateDevice(physicalDevice_, &createInfo, nullptr, &device_),
               "vkCreateDevice");
@@ -1270,9 +1405,27 @@ private:
 
         std::cout << "VkDevice created with VK_KHR_swapchain + descriptor indexing "
                      "(bindless textures) + VK_KHR_acceleration_structure + "
-                     "VK_KHR_ray_query + VK_KHR_buffer_device_address; queues retrieved.\n";
+                     "VK_KHR_ray_query + VK_KHR_buffer_device_address"
+                  << (useMeshParticles_ ? " + VK_EXT_mesh_shader (taskShader + meshShader)"
+                                        : "")
+                  << "; queues retrieved.\n";
 
         loadRayTracingFunctions();
+        loadMeshShaderFunctions();
+    }
+
+    // Step 8: resolve vkCmdDrawMeshTasksEXT through vkGetDeviceProcAddr (the
+    // VK_EXT_mesh_shader entry point is not statically imported).
+    void loadMeshShaderFunctions() {
+        cmdDrawMeshTasks_ = reinterpret_cast<PFN_vkCmdDrawMeshTasksEXT>(
+            vkGetDeviceProcAddr(device_, "vkCmdDrawMeshTasksEXT"));
+        std::cout << "Mesh shader function via vkGetDeviceProcAddr:\n"
+                  << "  vkCmdDrawMeshTasksEXT = "
+                  << (cmdDrawMeshTasks_ != nullptr ? "loaded" : "NULL") << "\n";
+        if (useMeshParticles_ && cmdDrawMeshTasks_ == nullptr) {
+            throw std::runtime_error(
+                "vkCmdDrawMeshTasksEXT is null although VK_EXT_mesh_shader was enabled");
+        }
     }
 
     // Resolve the ray tracing / acceleration structure entry points through
@@ -1573,11 +1726,18 @@ private:
     //   binding 3 = top-level acceleration structure for VK_KHR_ray_query (sprite.frag,
     //               background.frag; one TLAS per frame in flight)
     void createDescriptorSetLayout() {
+        // Step 8: particle.mesh reads the camera UBO (binding 0) and the particle
+        // SSBO (binding 2), so include MESH stage in those bindings when the
+        // task+mesh particle pipeline is active (legacy particles use VERTEX).
+        const VkShaderStageFlags meshStage =
+            useMeshParticles_ ? VK_SHADER_STAGE_MESH_BIT_EXT : 0;
+
         VkDescriptorSetLayoutBinding uboBinding{};
         uboBinding.binding = 0;
         uboBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         uboBinding.descriptorCount = 1;
-        uboBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        uboBinding.stageFlags =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | meshStage;
 
         VkDescriptorSetLayoutBinding textureBinding{};
         textureBinding.binding = 1;
@@ -1590,7 +1750,7 @@ private:
         particleBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         particleBinding.descriptorCount = 1;
         particleBinding.stageFlags =
-            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT | meshStage;
 
         VkDescriptorSetLayoutBinding tlasBinding{};
         tlasBinding.binding = 3;
@@ -1623,10 +1783,13 @@ private:
                                           &descriptorSetLayout_),
               "vkCreateDescriptorSetLayout");
         std::cout << "Descriptor set layout created (0: camera UBO + light "
-                     "(vertex+fragment), 1: bindless sampler2D["
+                     "(vertex+fragment"
+                  << (useMeshParticles_ ? "+mesh" : "") << "), 1: bindless sampler2D["
                   << kMaxTextures
                   << "] runtime array (PARTIALLY_BOUND_BIT), 2: particle SSBO "
-                     "(vertex+compute), 3: TLAS acceleration structure (fragment)).\n";
+                     "(vertex+compute"
+                  << (useMeshParticles_ ? "+mesh" : "")
+                  << "), 3: TLAS acceleration structure (fragment)).\n";
     }
 
     static VkVertexInputBindingDescription vertexBindingDescription() {
@@ -1907,34 +2070,72 @@ private:
         return module;
     }
 
-    // Step 5 (compute particles): graphics pipeline used to draw every particle as
-    // an instanced quad. No vertex buffer: particle.vert builds the 4 triangle-strip
-    // corners from gl_VertexIndex and reads the particle SSBO (binding 2) with
-    // gl_InstanceIndex. Additive blending makes the particles glow over the sprites.
+    // Step 5 + 8 (particle graphics pipeline):
+    //  * VK_EXT_mesh_shader (default when supported): particle.task ->
+    //    particle.mesh -> particle.frag. vkCmdDrawMeshTasksEXT(1,1,1) launches
+    //    one task workgroup; the task shader emits kParticleMeshWorkgroups mesh
+    //    workgroups; each mesh invocation reads one particle from the SSBO
+    //    (binding 2) and emits a 4-vertex / 2-triangle quad. Additive blending
+    //    and particle.frag are unchanged.
+    //  * Fallback (--legacy-particles or no mesh/task support): the Step-5
+    //    particle.vert instanced quad (TRIANGLE_STRIP, gl_InstanceIndex) pipeline.
     void createParticlePipeline() {
-        const std::filesystem::path vertPath = findAsset("shaders/particle.vert.spv");
+        VkShaderModule taskModule = VK_NULL_HANDLE;
+        VkShaderModule meshModule = VK_NULL_HANDLE;
+        VkShaderModule vertModule = VK_NULL_HANDLE;
+        VkShaderModule fragModule = VK_NULL_HANDLE;
+        std::array<VkPipelineShaderStageCreateInfo, 3> shaderStages{};
+        uint32_t stageCount = 0;
+
         const std::filesystem::path fragPath = findAsset("shaders/particle.frag.spv");
-        std::cout << "Loading particle shaders:\n  " << vertPath.string() << "\n  "
-                  << fragPath.string() << "\n";
+        if (useMeshParticles_) {
+            const std::filesystem::path taskPath = findAsset("shaders/particle.task.spv");
+            const std::filesystem::path meshPath = findAsset("shaders/particle.mesh.spv");
+            std::cout << "Loading particle task/mesh shaders (VK_EXT_mesh_shader):\n  "
+                      << taskPath.string() << "\n  " << meshPath.string() << "\n  "
+                      << fragPath.string() << "\n";
 
-        VkShaderModule vertModule = createShaderModule(readFile(vertPath));
-        VkShaderModule fragModule = createShaderModule(readFile(fragPath));
+            taskModule = createShaderModule(readFile(taskPath));
+            meshModule = createShaderModule(readFile(meshPath));
+            fragModule = createShaderModule(readFile(fragPath));
 
-        VkPipelineShaderStageCreateInfo vertStage{};
-        vertStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        vertStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
-        vertStage.module = vertModule;
-        vertStage.pName = "main";
+            shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            shaderStages[0].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+            shaderStages[0].module = taskModule;
+            shaderStages[0].pName = "main";
 
-        VkPipelineShaderStageCreateInfo fragStage{};
-        fragStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        fragStage.module = fragModule;
-        fragStage.pName = "main";
+            shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            shaderStages[1].stage = VK_SHADER_STAGE_MESH_BIT_EXT;
+            shaderStages[1].module = meshModule;
+            shaderStages[1].pName = "main";
 
-        const VkPipelineShaderStageCreateInfo shaderStages[] = {vertStage, fragStage};
+            shaderStages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            shaderStages[2].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            shaderStages[2].module = fragModule;
+            shaderStages[2].pName = "main";
+            stageCount = 3;
+        } else {
+            const std::filesystem::path vertPath = findAsset("shaders/particle.vert.spv");
+            std::cout << "Loading legacy particle shaders:\n  " << vertPath.string()
+                      << "\n  " << fragPath.string() << "\n";
+
+            vertModule = createShaderModule(readFile(vertPath));
+            fragModule = createShaderModule(readFile(fragPath));
+
+            shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+            shaderStages[0].module = vertModule;
+            shaderStages[0].pName = "main";
+
+            shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            shaderStages[1].module = fragModule;
+            shaderStages[1].pName = "main";
+            stageCount = 2;
+        }
 
         // No vertex bindings / attributes: positions come from the particle SSBO.
+        // For the mesh pipeline these states are ignored, but keep them valid.
         VkPipelineVertexInputStateCreateInfo vertexInput{};
         vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vertexInput.vertexBindingDescriptionCount = 0;
@@ -1942,7 +2143,8 @@ private:
 
         VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
         inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-        inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        inputAssembly.topology = useMeshParticles_ ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+                                                   : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
         inputAssembly.primitiveRestartEnable = VK_FALSE;
 
         VkPipelineViewportStateCreateInfo viewportState{};
@@ -1993,20 +2195,30 @@ private:
         dynamicState.dynamicStateCount = 2;
         dynamicState.pDynamicStates = dynamicStates;
 
-        // Same descriptor set layout as the sprite pipeline (camera UBO + SSBO),
-        // but no push constants are needed for particles.
+        // Same descriptor set layout as the sprite pipeline (camera UBO + SSBO).
+        // The mesh/task pipeline adds an 8-byte task-stage push constant block
+        // (particleCount + workgroupCount) used by particle.task.
+        const VkPushConstantRange particlePushRange{
+            VK_SHADER_STAGE_TASK_BIT_EXT,
+            0,
+            sizeof(ParticleMeshPushConstants),
+        };
         VkPipelineLayoutCreateInfo layoutInfo{};
         layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         layoutInfo.setLayoutCount = 1;
         layoutInfo.pSetLayouts = &descriptorSetLayout_;
+        if (useMeshParticles_) {
+            layoutInfo.pushConstantRangeCount = 1;
+            layoutInfo.pPushConstantRanges = &particlePushRange;
+        }
         check(vkCreatePipelineLayout(device_, &layoutInfo, nullptr,
                                      &particlePipelineLayout_),
               "vkCreatePipelineLayout");
 
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-        pipelineInfo.stageCount = 2;
-        pipelineInfo.pStages = shaderStages;
+        pipelineInfo.stageCount = stageCount;
+        pipelineInfo.pStages = shaderStages.data();
         pipelineInfo.pVertexInputState = &vertexInput;
         pipelineInfo.pInputAssemblyState = &inputAssembly;
         pipelineInfo.pViewportState = &viewportState;
@@ -2023,11 +2235,22 @@ private:
                                         nullptr, &particlePipeline_),
               "vkCreateGraphicsPipelines");
 
-        vkDestroyShaderModule(device_, fragModule, nullptr);
-        vkDestroyShaderModule(device_, vertModule, nullptr);
+        if (fragModule != VK_NULL_HANDLE) vkDestroyShaderModule(device_, fragModule, nullptr);
+        if (vertModule != VK_NULL_HANDLE) vkDestroyShaderModule(device_, vertModule, nullptr);
+        if (meshModule != VK_NULL_HANDLE) vkDestroyShaderModule(device_, meshModule, nullptr);
+        if (taskModule != VK_NULL_HANDLE) vkDestroyShaderModule(device_, taskModule, nullptr);
 
-        std::cout << "Particle graphics pipeline created (TRIANGLE_STRIP quad, "
-                     "instanced draw, additive blend).\n";
+        if (useMeshParticles_) {
+            std::cout << "Particle TASK+MESH graphics pipeline created (VK_EXT_mesh_shader: "
+                         "particle.task -> "
+                      << kParticleMeshWorkgroups << " mesh workgroups x "
+                      << kParticleMeshInvocations
+                      << " invocations, 4 vertices + 2 triangles per particle from SSBO, "
+                         "vkCmdDrawMeshTasksEXT(1,1,1), additive blend).\n";
+        } else {
+            std::cout << "Particle LEGACY graphics pipeline created (particle.vert "
+                         "TRIANGLE_STRIP instanced quad draw, additive blend).\n";
+        }
     }
 
     // Step 5 (compute particles): standalone compute pipeline. Its pipeline layout
@@ -3491,7 +3714,150 @@ private:
 
         check(vkAllocateCommandBuffers(device_, &allocInfo, commandBuffers_.data()),
               "vkAllocateCommandBuffers");
-        std::cout << "Allocated " << commandBuffers_.size() << " command buffers.\n";
+        std::cout << "Allocated " << commandBuffers_.size()
+                  << " primary command buffer(s) from the main command pool.\n";
+    }
+
+    // Step 8 (multi-thread recording): each worker gets its own command pool on
+    // the graphics queue family and one secondary command buffer per frame in
+    // flight, then a persistent std::thread is started. Pools/buffers are created
+    // on the main thread before the worker thread touches them; after that the
+    // main thread only resets/executes the secondary through the submitted primary
+    // after the worker has finished recording it.
+    void createRecordingWorkers() {
+        std::cout << "\nMulti-thread command buffer recording (secondary command buffers):\n";
+        for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
+            RecordingWorker& worker = recordingWorkers_[w];
+            VkCommandPoolCreateInfo poolInfo{};
+            poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            poolInfo.queueFamilyIndex = *queueFamilies_.graphics;
+            check(vkCreateCommandPool(device_, &poolInfo, nullptr, &worker.pool),
+                  "vkCreateCommandPool(worker)");
+
+            VkCommandBufferAllocateInfo allocInfo{};
+            allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            allocInfo.commandPool = worker.pool;
+            allocInfo.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+            allocInfo.commandBufferCount =
+                static_cast<uint32_t>(worker.secondary.size());
+            check(vkAllocateCommandBuffers(device_, &allocInfo, worker.secondary.data()),
+                  "vkAllocateCommandBuffers(worker)");
+
+            std::cout << "  worker " << w << ": own command pool (graphics family "
+                      << *queueFamilies_.graphics << ") + " << worker.secondary.size()
+                      << " secondary command buffer(s) (one per frame in flight)\n";
+        }
+        for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
+            recordingWorkers_[w].thread =
+                std::thread([this, w]() { recordingWorkerLoop(w); });
+        }
+        std::cout << "  " << kRecordingWorkerCount
+                  << " worker threads started: worker 0 records the ray-traced background + "
+                     "entities[0..2], worker 1 records entities[3..5] + the particle "
+                     "task/mesh draw; the main thread records compute + TLAS in the primary "
+                     "buffer concurrently, then the primary executes both secondaries in the "
+                     "render pass and submits once on graphics queue family "
+                  << *queueFamilies_.graphics << ".\n";
+    }
+
+    // Step 8: persistent worker loop. It waits for a job generation bump, records
+    // its own secondary command buffer for the requested frame slot/image, stores
+    // any exception for the main thread and marks the job done.
+    void recordingWorkerLoop(uint32_t workerIndex) {
+        RecordingWorker& worker = recordingWorkers_[workerIndex];
+        uint32_t seenGeneration = 0;
+        for (;;) {
+            VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+            uint32_t imageIndex = 0;
+            uint32_t frameIndex = 0;
+            {
+                std::unique_lock<std::mutex> lock(worker.mutex);
+                worker.cv.wait(lock, [&] {
+                    return worker.stop || worker.generation != seenGeneration;
+                });
+                if (worker.stop) {
+                    break;
+                }
+                seenGeneration = worker.generation;
+                commandBuffer = worker.jobCommandBuffer;
+                imageIndex = worker.jobImageIndex;
+                frameIndex = worker.jobFrameIndex;
+            }
+
+            std::exception_ptr error;
+            try {
+                recordSecondaryCommandBuffer(commandBuffer, imageIndex, frameIndex,
+                                             workerIndex);
+            } catch (...) {
+                error = std::current_exception();
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(worker.mutex);
+                worker.error = error;
+                worker.done = true;
+            }
+            worker.cv.notify_all();
+        }
+    }
+
+    // Step 8: wake both worker threads for this frame slot. Called before the main
+    // thread starts recording the primary buffer so secondary recording overlaps
+    // compute + TLAS recording on the main thread.
+    void dispatchRecordingWorkers(uint32_t imageIndex, uint32_t frameIndex) {
+        recordingWindowStart_ = std::chrono::steady_clock::now();
+        for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
+            RecordingWorker& worker = recordingWorkers_[w];
+            {
+                std::lock_guard<std::mutex> lock(worker.mutex);
+                worker.jobCommandBuffer = worker.secondary[frameIndex];
+                worker.jobImageIndex = imageIndex;
+                worker.jobFrameIndex = frameIndex;
+                worker.error = nullptr;
+                worker.done = false;
+                ++worker.generation;
+            }
+            worker.cv.notify_all();
+        }
+        recordingJobs_ += kRecordingWorkerCount;
+    }
+
+    // Step 8: wait until both secondaries for this frame are recorded, rethrow a
+    // worker-side recording error on the main thread, and collect timing stats.
+    void waitForRecordingWorkers() {
+        for (RecordingWorker& worker : recordingWorkers_) {
+            std::exception_ptr error;
+            {
+                std::unique_lock<std::mutex> lock(worker.mutex);
+                worker.cv.wait(lock, [&] { return worker.done; });
+                error = worker.error;
+            }
+            if (error) {
+                std::rethrow_exception(error);
+            }
+        }
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - recordingWindowStart_).count();
+        recordingWindowMsSum_ += elapsedMs;
+        recordingWindowSamples_ += 1;
+    }
+
+    // Step 8: stop and join the worker threads (called from cleanup before the
+    // worker command pools are destroyed).
+    void shutdownRecordingWorkers() {
+        for (RecordingWorker& worker : recordingWorkers_) {
+            {
+                std::lock_guard<std::mutex> lock(worker.mutex);
+                worker.stop = true;
+            }
+            worker.cv.notify_all();
+        }
+        for (RecordingWorker& worker : recordingWorkers_) {
+            if (worker.thread.joinable()) {
+                worker.thread.join();
+            }
+        }
     }
 
     // Step 10: per-frame semaphores/fences + per-swapchain-image render-finished semaphores.
@@ -3677,6 +4043,112 @@ private:
 
     // ---------------------------------------------------------------- recording + drawing
 
+    // Step 5 + 8: record one worker's secondary command buffer. Both secondaries
+    // continue our render pass; worker 0 draws the RT background + entities[0..2],
+    // worker 1 draws entities[3..5] + the particle draw (task/mesh or legacy
+    // instanced). Viewport/scissor are dynamic, so every secondary records its own
+    // values (dynamic state is not inherited from the primary command buffer).
+    void recordSecondaryCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex,
+                                      uint32_t frameIndex, uint32_t workerIndex) {
+        check(vkResetCommandBuffer(commandBuffer, 0),
+              "vkResetCommandBuffer(secondary)");
+
+        VkCommandBufferInheritanceInfo inheritance{};
+        inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        inheritance.renderPass = renderPass_;
+        inheritance.subpass = 0;
+        inheritance.framebuffer = swapchainFramebuffers_[imageIndex];
+        inheritance.occlusionQueryEnable = VK_FALSE;
+
+        VkCommandBufferBeginInfo beginInfo{};
+        beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT |
+                          VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
+        beginInfo.pInheritanceInfo = &inheritance;
+        check(vkBeginCommandBuffer(commandBuffer, &beginInfo),
+              "vkBeginCommandBuffer(secondary)");
+
+        VkViewport viewport{};
+        viewport.x = 0.0f;
+        viewport.y = 0.0f;
+        viewport.width = static_cast<float>(swapchainExtent_.width);
+        viewport.height = static_cast<float>(swapchainExtent_.height);
+        viewport.minDepth = 0.0f;
+        viewport.maxDepth = 1.0f;
+        vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+
+        VkRect2D scissor{};
+        scissor.offset = {0, 0};
+        scissor.extent = swapchainExtent_;
+        vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+
+        auto drawEntities = [&](size_t beginIndex, size_t endIndex) {
+            if (beginIndex >= endIndex) {
+                return;
+            }
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              graphicsPipeline_);
+            const VkDeviceSize offsets[] = {0};
+            vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer_, offsets);
+            vkCmdBindIndexBuffer(commandBuffer, indexBuffer_, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    pipelineLayout_, 0, 1, &descriptorSets_[frameIndex],
+                                    0, nullptr);
+            // One draw per entity: push the 96-byte block (model + tint + textureIndex),
+            // then draw the shared quad. The fragment shader samples textures[textureIndex].
+            const size_t last = std::min(endIndex, entities_.size());
+            for (size_t i = beginIndex; i < last; ++i) {
+                const Entity& entity = entities_[i];
+                PushConstants push{};
+                push.model = entityModelMatrix(entity);
+                push.tint = entityTint(entity);
+                push.textureIndex = static_cast<int32_t>(entityTextureIndex(entity));
+                vkCmdPushConstants(commandBuffer, pipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(push), &push);
+                vkCmdDrawIndexed(commandBuffer,
+                                 static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
+            }
+        };
+
+        if (workerIndex == 0) {
+            // Ray-traced floor: one full-screen triangle, 1 shadow ray / pixel toward
+            // the orbiting light (background.frag, set 0 binding 3 = this slot's TLAS).
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              backgroundPipeline_);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    backgroundPipelineLayout_, 0, 1,
+                                    &descriptorSets_[frameIndex], 0, nullptr);
+            vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+            drawEntities(0, kRecordingEntitySplit);
+        } else {
+            drawEntities(kRecordingEntitySplit, entities_.size());
+
+            // Particles: VK_EXT_mesh_shader task+mesh draw (default) or the legacy
+            // instanced particle.vert draw (--legacy-particles / unsupported device).
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              particlePipeline_);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    particlePipelineLayout_, 0, 1,
+                                    &descriptorSets_[frameIndex], 0, nullptr);
+            if (useMeshParticles_) {
+                const ParticleMeshPushConstants particlePush{
+                    kParticleCount, kParticleMeshWorkgroups};
+                vkCmdPushConstants(commandBuffer, particlePipelineLayout_,
+                                   VK_SHADER_STAGE_TASK_BIT_EXT, 0,
+                                   sizeof(particlePush), &particlePush);
+                // 1 task workgroup -> EmitMeshTasksEXT(kParticleMeshWorkgroups, 1, 1).
+                cmdDrawMeshTasks_(commandBuffer, 1, 1, 1);
+            } else {
+                vkCmdDraw(commandBuffer, 4, kParticleCount, 0, 0);
+            }
+        }
+
+        check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer(secondary)");
+    }
+
+    // Main-thread primary command buffer: compute particle simulation, TLAS
+    // rebuild, then the render pass that executes the two worker secondaries.
     void recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex,
                              uint32_t frameIndex) {
         VkCommandBufferBeginInfo beginInfo{};
@@ -3701,13 +4173,20 @@ private:
             }
         }
 
-        // WAR barrier: the previous frame's particle vertex shader must finish
+        // The particle SSBO is read by the mesh shader (task+mesh path) or by the
+        // legacy vertex shader (fallback); use the matching consumer stage in the
+        // WAR/RAW barriers around the compute dispatch.
+        const VkPipelineStageFlags particleConsumerStage =
+            useMeshParticles_ ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT
+                              : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+
+        // WAR barrier: the previous frame's particle mesh/vertex shader must finish
         // reading the SSBO before this frame's compute shader overwrites it.
         VkMemoryBarrier particleWarBarrier{};
         particleWarBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         particleWarBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
         particleWarBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+        vkCmdPipelineBarrier(commandBuffer, particleConsumerStage,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &particleWarBarrier, 0, nullptr, 0, nullptr);
 
@@ -3732,13 +4211,13 @@ private:
                                 timestampQueryPool_, frameIndex * 2 + 1);
         }
 
-        // RAW barrier: compute shader SSBO writes -> particle vertex shader SSBO reads.
+        // RAW barrier: compute shader SSBO writes -> particle mesh/vertex shader reads.
         VkMemoryBarrier particleBarrier{};
         particleBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         particleBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         particleBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
+                             particleConsumerStage, 0, 1,
                              &particleBarrier, 0, nullptr, 0, nullptr);
 
         // ---- Ray tracing (step 6): rebuild this frame slot's TLAS -----------------
@@ -3786,6 +4265,11 @@ private:
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
                              &tlasBarrier, 0, nullptr, 0, nullptr);
 
+        // Step 8: the worker secondaries were dispatched before this primary
+        // recording started, so they record in parallel with the compute + TLAS
+        // section above. Wait for both before executing them in the render pass.
+        waitForRecordingWorkers();
+
         VkRenderPassBeginInfo renderPassInfo{};
         renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         renderPassInfo.renderPass = renderPass_;
@@ -3798,64 +4282,20 @@ private:
         renderPassInfo.clearValueCount = 1;
         renderPassInfo.pClearValues = &clearColor;
 
+        // All draw commands live in the two worker secondary command buffers:
+        //   secondary[0] = RT background + entities[0..2]
+        //   secondary[1] = entities[3..5] + particle task/mesh draw
+        // Execution order preserves the original background -> sprites -> particles
+        // order and the additive blend result.
         vkCmdBeginRenderPass(commandBuffer, &renderPassInfo,
-                             VK_SUBPASS_CONTENTS_INLINE);
-
-        VkViewport viewport{};
-        viewport.x = 0.0f;
-        viewport.y = 0.0f;
-        viewport.width = static_cast<float>(swapchainExtent_.width);
-        viewport.height = static_cast<float>(swapchainExtent_.height);
-        viewport.minDepth = 0.0f;
-        viewport.maxDepth = 1.0f;
-        vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-
-        VkRect2D scissor{};
-        scissor.offset = {0, 0};
-        scissor.extent = swapchainExtent_;
-        vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-
-        // Ray-traced floor: one full-screen triangle, 1 shadow ray / pixel toward
-        // the orbiting light (background.frag, set 0 binding 3 = this slot's TLAS).
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          backgroundPipeline_);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                backgroundPipelineLayout_, 0, 1,
-                                &descriptorSets_[frameIndex], 0, nullptr);
-        vkCmdDraw(commandBuffer, 3, 1, 0, 0);
-
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          graphicsPipeline_);
-
-        const VkDeviceSize offsets[] = {0};
-        vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer_, offsets);
-        vkCmdBindIndexBuffer(commandBuffer, indexBuffer_, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                pipelineLayout_, 0, 1, &descriptorSets_[frameIndex],
-                                0, nullptr);
-
-        // One draw per entity: push the 96-byte block (model + tint + textureIndex),
-        // then draw the shared quad. The fragment shader samples textures[textureIndex].
-        for (const Entity& entity : entities_) {
-            PushConstants push{};
-            push.model = entityModelMatrix(entity);
-            push.tint = entityTint(entity);
-            push.textureIndex = static_cast<int32_t>(entityTextureIndex(entity));
-            vkCmdPushConstants(commandBuffer, pipelineLayout_,
-                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(push), &push);
-            vkCmdDrawIndexed(commandBuffer,
-                             static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
+                             VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        std::array<VkCommandBuffer, kRecordingWorkerCount> secondaries{};
+        for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
+            secondaries[w] = recordingWorkers_[w].secondary[frameIndex];
         }
-
-        // Particles: one instanced draw = 4 quad vertices x 16384 instances.
-        // particle.vert reads the particle SSBO (set 0, binding 2) with gl_InstanceIndex.
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          particlePipeline_);
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                particlePipelineLayout_, 0, 1,
-                                &descriptorSets_[frameIndex], 0, nullptr);
-        vkCmdDraw(commandBuffer, 4, kParticleCount, 0, 0);
+        vkCmdExecuteCommands(commandBuffer,
+                             static_cast<uint32_t>(secondaries.size()),
+                             secondaries.data());
         vkCmdEndRenderPass(commandBuffer);
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
@@ -3894,6 +4334,11 @@ private:
               "vkResetCommandBuffer");
 
         slotFrameNumber_[currentFrame_] = ++framesSubmitted_;
+        // Step 8: wake the two worker threads first so they record their secondary
+        // command buffers while the main thread records compute + TLAS in the
+        // primary buffer. recordCommandBuffer() waits for them before executing
+        // the secondaries inside the render pass.
+        dispatchRecordingWorkers(imageIndex, currentFrame_);
         recordCommandBuffer(commandBuffers_[currentFrame_], imageIndex, currentFrame_);
 
         const VkSemaphore waitSemaphores[] = {
@@ -3991,9 +4436,28 @@ private:
         std::cout << "  textures (bindless slots): [0] player.png=player, "
                      "[1] enemy_idle.png=Idle/Patrol, [2] enemy_chase.png=Chase/Attack, "
                      "[3] obstacle.png=object\n";
-        std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
-                     "(set 0 binding 2), compute updates them every frame, one instanced "
-                     "draw renders them.\n";
+        if (useMeshParticles_) {
+            std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
+                         "(set 0 binding 2); compute (particle.comp) updates them every frame; "
+                         "VK_EXT_mesh_shader ACTIVE: particle.task emits "
+                      << kParticleMeshWorkgroups << " mesh workgroups, particle.mesh expands "
+                      << kParticleMeshInvocations
+                      << " particles/workgroup into quads (4 vertices + 2 triangles each), "
+                         "particle.frag additive blend; vkCmdDrawMeshTasksEXT(1,1,1) replaces "
+                         "the instanced particle.vert draw.\n";
+        } else {
+            std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
+                         "(set 0 binding 2); compute (particle.comp) updates them every frame; "
+                         "LEGACY fallback: particle.vert instanced quad draw "
+                         "(VK_EXT_mesh_shader task/mesh pipeline inactive"
+                      << (meshShaderAvailable_ ? " because of --legacy-particles" : " (unsupported)")
+                      << ").\n";
+        }
+        std::cout << "  command recording: " << kRecordingWorkerCount << " worker threads with "
+                     "their own command pools record secondary command buffers in parallel "
+                     "(worker 0: RT background + entities[0..2], worker 1: entities[3..5] + "
+                     "particle draw); primary buffer records compute + TLAS, executes both "
+                     "secondaries in the render pass, one vkQueueSubmit on the graphics queue.\n";
         std::cout << "  ray tracing: VK_KHR_ray_query inline in sprite.frag + "
                      "background.frag (1 ray/pixel), BLAS = unit thin box, TLAS = "
                   << kRtEntityInstanceCount
@@ -4082,6 +4546,36 @@ private:
                       << std::defaultfloat << std::setprecision(6) << "\n";
         }
 
+        // Step 8: report the active particle renderer and the multi-thread recorder.
+        if (useMeshParticles_) {
+            std::cout << "Mesh shader summary: ACTIVE (VK_EXT_mesh_shader task + mesh): "
+                      << kParticleMeshWorkgroups << " mesh workgroups x "
+                      << kParticleMeshInvocations << " invocations, "
+                      << (kParticleCount * 4) << " mesh vertices + " << (kParticleCount * 2)
+                      << " triangles per frame; no instanced particle.vert draw.\n";
+        } else {
+            std::cout << "Mesh shader summary: INACTIVE (legacy particle.vert instanced draw, "
+                      << kParticleCount << " quads/frame; "
+                      << (meshShaderAvailable_ ? "--legacy-particles" : "mesh shader unsupported")
+                      << ").\n";
+        }
+        if (recordingWindowSamples_ > 0) {
+            std::cout << "Recording summary: " << kRecordingWorkerCount << " worker threads, "
+                      << kRecordingWorkerCount << " dedicated command pools (graphics family "
+                      << *queueFamilies_.graphics << "), "
+                      << (kRecordingWorkerCount * kMaxFramesInFlight)
+                      << " secondary command buffers; " << recordingJobs_
+                      << " secondary recordings in " << recordingWindowSamples_
+                      << " frames (2/frame in parallel), avg parallel window "
+                      << std::fixed << std::setprecision(3)
+                      << (recordingWindowMsSum_ /
+                          static_cast<double>(recordingWindowSamples_))
+                      << " ms (includes main-thread compute/TLAS + worker recording); "
+                         "secondaries executed by the primary and submitted once per frame on "
+                         "the graphics queue.\n"
+                      << std::defaultfloat << std::setprecision(6);
+        }
+
         if (!mlpEnabled_) {
             std::cout << "MLP summary: disabled (--fsm pure C++ FSM fallback mode).\n";
         } else if (mlpBatchesSubmitted_ == 0) {
@@ -4164,8 +4658,20 @@ private:
     }
 
     void cleanup() {
+        // Step 8: join the recording worker threads before any Vulkan object they
+        // use (command pools, pipelines, render pass) is destroyed.
+        shutdownRecordingWorkers();
+
         if (device_ != VK_NULL_HANDLE) {
             vkDeviceWaitIdle(device_);
+
+            for (RecordingWorker& worker : recordingWorkers_) {
+                if (worker.pool != VK_NULL_HANDLE) {
+                    vkDestroyCommandPool(device_, worker.pool, nullptr);
+                    worker.pool = VK_NULL_HANDLE;
+                }
+                worker.secondary.fill(VK_NULL_HANDLE);
+            }
 
             for (VkSemaphore semaphore : renderFinishedSemaphores_) {
                 vkDestroySemaphore(device_, semaphore, nullptr);
@@ -4452,6 +4958,11 @@ private:
     VkPipeline particlePipeline_ = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> swapchainFramebuffers_;
 
+    // Step 8 (VK_EXT_mesh_shader): device support / active particle path.
+    bool meshShaderAvailable_ = false;  // extension + taskShader + meshShader reported by the GPU
+    bool useMeshParticles_ = false;     // true when the task+mesh particle pipeline is active
+    PFN_vkCmdDrawMeshTasksEXT cmdDrawMeshTasks_ = nullptr;
+
     // Compute particle simulation: standalone compute pipeline, particle SSBO, GPU timer.
     VkPipelineLayout computePipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline computePipeline_ = VK_NULL_HANDLE;
@@ -4535,6 +5046,28 @@ private:
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> commandBuffers_;
 
+    // Step 8 (multi-thread command buffer recording): one persistent worker
+    // thread + own command pool + one secondary command buffer per frame slot.
+    struct RecordingWorker {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        std::array<VkCommandBuffer, kMaxFramesInFlight> secondary{};
+        VkCommandBuffer jobCommandBuffer = VK_NULL_HANDLE;
+        uint32_t jobImageIndex = 0;
+        uint32_t jobFrameIndex = 0;
+        uint32_t generation = 0;
+        bool stop = false;
+        bool done = false;
+        std::exception_ptr error;
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::thread thread;
+    };
+    std::array<RecordingWorker, kRecordingWorkerCount> recordingWorkers_{};
+    std::chrono::steady_clock::time_point recordingWindowStart_{};
+    uint64_t recordingJobs_ = 0;
+    double recordingWindowMsSum_ = 0.0;
+    uint64_t recordingWindowSamples_ = 0;
+
     // Geometry: one textured quad (4 vertices, 2 triangles).
     std::vector<Vertex> vertices_ = {
         {{-0.5f, 0.5f}, {1.0f, 1.0f, 1.0f}, {0.0f, 0.0f}},  // top-left
@@ -4583,6 +5116,7 @@ private:
 
     int maxFrames_ = 0;
     bool mlpEnabled_ = true;  // false with --fsm: pure C++ FSM path (no MLP dispatches)
+    bool forceLegacyParticles_ = false;  // true with --legacy-particles: skip mesh pipeline
 };
 
 }  // namespace
@@ -4590,6 +5124,7 @@ private:
 int main(int argc, char** argv) {
     int maxFrames = 0;
     bool mlpEnabled = true;
+    bool forceLegacyParticles = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -4597,10 +5132,14 @@ int main(int argc, char** argv) {
             maxFrames = std::atoi(argv[++i]);
         } else if (argument == "--fsm") {
             mlpEnabled = false;
+        } else if (argument == "--legacy-particles") {
+            forceLegacyParticles = true;
         } else if (argument == "--help" || argument == "-h") {
-            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm]\n"
-                         "  --frames N   render N frames, then exit (0 = run until window closes)\n"
-                         "  --fsm        disable the GPU MLP policy and use the pure C++ FSM only\n";
+            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles]\n"
+                         "  --frames N           render N frames, then exit (0 = run until window closes)\n"
+                         "  --fsm                disable the GPU MLP policy and use the pure C++ FSM only\n"
+                         "  --legacy-particles   use the old particle.vert instanced quad draw instead of\n"
+                         "                       the VK_EXT_mesh_shader task+mesh particle pipeline\n";
             return EXIT_SUCCESS;
         } else {
             std::cerr << "Unknown argument: " << argument << "\n";
@@ -4614,7 +5153,7 @@ int main(int argc, char** argv) {
               << ", " << kWidth << "x" << kHeight << ")\n";
 
     try {
-        VulkanApp app(maxFrames, mlpEnabled);
+        VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";

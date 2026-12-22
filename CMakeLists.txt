@@ -36,6 +36,8 @@ file(MAKE_DIRECTORY "${SHADER_BIN_DIR}")
 set(VERT_SPV "${SHADER_BIN_DIR}/sprite.vert.spv")
 set(FRAG_SPV "${SHADER_BIN_DIR}/sprite.frag.spv")
 set(PARTICLE_VERT_SPV "${SHADER_BIN_DIR}/particle.vert.spv")
+set(PARTICLE_TASK_SPV "${SHADER_BIN_DIR}/particle.task.spv")
+set(PARTICLE_MESH_SPV "${SHADER_BIN_DIR}/particle.mesh.spv")
 set(PARTICLE_FRAG_SPV "${SHADER_BIN_DIR}/particle.frag.spv")
 set(PARTICLE_COMP_SPV "${SHADER_BIN_DIR}/particle.comp.spv")
 set(BACKGROUND_VERT_SPV "${SHADER_BIN_DIR}/background.vert.spv")
@@ -64,6 +66,25 @@ add_custom_command(
             "${SHADER_SRC_DIR}/particle.vert" -o "${PARTICLE_VERT_SPV}"
     DEPENDS "${SHADER_SRC_DIR}/particle.vert"
     COMMENT "Compiling particle.vert"
+    VERBATIM
+)
+# Task/mesh shaders target Vulkan 1.2 (SPIR-V 1.5): glslc emits OpExecutionMode
+# LocalSize for them, whereas --target-env=vulkan1.3 emits SPIR-V 1.6 LocalSizeId
+# which would additionally require the maintenance4 feature.
+add_custom_command(
+    OUTPUT "${PARTICLE_TASK_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=task --target-env=vulkan1.2
+            "${SHADER_SRC_DIR}/particle.task" -o "${PARTICLE_TASK_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/particle.task"
+    COMMENT "Compiling particle.task"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${PARTICLE_MESH_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=mesh --target-env=vulkan1.2
+            "${SHADER_SRC_DIR}/particle.mesh" -o "${PARTICLE_MESH_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/particle.mesh"
+    COMMENT "Compiling particle.mesh"
     VERBATIM
 )
 add_custom_command(
@@ -108,7 +129,8 @@ add_custom_command(
 )
 add_custom_target(shaders ALL DEPENDS
     "${VERT_SPV}" "${FRAG_SPV}"
-    "${PARTICLE_VERT_SPV}" "${PARTICLE_FRAG_SPV}" "${PARTICLE_COMP_SPV}"
+    "${PARTICLE_VERT_SPV}" "${PARTICLE_TASK_SPV}" "${PARTICLE_MESH_SPV}"
+    "${PARTICLE_FRAG_SPV}" "${PARTICLE_COMP_SPV}"
     "${BACKGROUND_VERT_SPV}" "${BACKGROUND_FRAG_SPV}" "${MLP_COMP_SPV}")
 
 # --- Executable -------------------------------------------------------------
