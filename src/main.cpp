@@ -30,6 +30,11 @@
 //                                       (binding 2); barrier COMPUTE->VERTEX; particle.vert
 //                                       reads it via gl_InstanceIndex (instanced quad draw),
 //                                       GPU timestamps measure the dispatch time per frame
+//   * ray tracing (ray query)        -> VK_KHR_ray_query: BLAS = unit thin box (sprite quad
+//                                       extruded), TLAS = 6 entity instances rebuilt every
+//                                       frame; binding 3 = TLAS; sprite.frag + background.frag
+//                                       cast 1 ray/pixel toward an orbiting point light for
+//                                       2D lighting + ray-traced shadows
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -106,6 +111,16 @@ constexpr uint32_t kParticleWorkgroupSize = 256;
 constexpr uint32_t kParticleWorkgroups =
     (kParticleCount + kParticleWorkgroupSize - 1) / kParticleWorkgroupSize;
 constexpr uint32_t kMaxAttackSources = 4;  // the 4 FSM enemies (entities_[1..4])
+
+// Ray tracing (step 6): VK_KHR_ray_query, exactly one ray per fragment, inline
+// in the fragment shaders (no ray tracing pipeline). Each entity is a thin box
+// (the sprite quad extruded along Z) in the TLAS; rays travel in the z = 0 plane
+// toward an orbiting point light stored in CameraUBO::light.
+constexpr float kRtBoxThickness = 0.12f;     // world-space box thickness around z = 0
+constexpr float kLightOrbitSpeed = 0.55f;    // radians / second
+constexpr float kLightOrbitRadiusX = 1.38f;
+constexpr float kLightOrbitRadiusY = 0.66f;
+constexpr float kLightIntensity = 1.0f;
 
 // Gameplay / camera constants (world units at z = 0).
 constexpr float kPlayerSpeed = 1.25f;      // world units per second
@@ -388,10 +403,14 @@ struct Vertex {
     float texCoord[2];
 };
 
-// Camera uniform block: view * projection, one per frame in flight, shared by all sprites.
+// Camera uniform block: view * projection + the orbiting ray-traced point light,
+// one per frame in flight, shared by the sprites, particles and background.
 struct alignas(16) CameraUBO {
-    Mat4 viewProj;
+    Mat4 viewProj;  // offset 0,  64 bytes
+    Vec4 light;     // offset 64, 16 bytes: xy = light position, z = intensity, w = time
 };
+static_assert(sizeof(CameraUBO) == 80, "CameraUBO must be 80 bytes (mat4 viewProj + vec4 light)");
+static_assert(offsetof(CameraUBO, light) == 64, "CameraUBO::light must be at offset 64");
 
 // Per-sprite push constants: model matrix = T * Rz * S (vertex stage), state tint
 // colour and bindless texture index (fragment stage). 64 + 16 + 4 bytes padded to
@@ -404,7 +423,6 @@ struct alignas(16) PushConstants {
     int32_t padding[3];     // offset 84, 12 bytes -> total 96 bytes
 };
 
-static_assert(sizeof(CameraUBO) == 64, "CameraUBO must be 64 bytes (mat4)");
 static_assert(sizeof(PushConstants) == 96,
               "Push constant block must be 64 + 16 + 4 (+12 padding) = 96 bytes");
 static_assert(alignof(PushConstants) == 16, "Push constant block must stay 16-byte aligned");
@@ -442,6 +460,59 @@ static_assert(sizeof(ComputePushConstants) == 96,
 static_assert(alignof(ComputePushConstants) == 16, "Compute push constants must be 16-byte aligned");
 static_assert(offsetof(ComputePushConstants, bounds) == 16, "bounds must be at offset 16");
 static_assert(offsetof(ComputePushConstants, attacks) == 32, "attacks must be at offset 32");
+
+// Ray tracing geometry: one BLAS = unit box [-0.5, 0.5]^3 made of 6 faces x 4
+// vertices (24 vertices, 12 triangles). Winding is counter-clockwise when viewed
+// from outside, so the geometric normal cross(b - a, c - a) points outward; a
+// ray that starts inside the box (a sprite fragment) only meets back-facing exit
+// faces, which gl_RayFlagsCullBackFaceEXT ignores (no self-shadowing).
+struct RtVertex {
+    float x;
+    float y;
+    float z;
+};
+
+constexpr std::array<RtVertex, 24> kRtBoxVertices = {{
+    // +X face
+    {0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, 0.5f}, {0.5f, -0.5f, 0.5f},
+    // -X face
+    {-0.5f, -0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, -0.5f}, {-0.5f, -0.5f, -0.5f},
+    // +Y face
+    {-0.5f, 0.5f, -0.5f}, {-0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, -0.5f},
+    // -Y face
+    {-0.5f, -0.5f, 0.5f}, {-0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, -0.5f, 0.5f},
+    // +Z face
+    {-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f},
+    // -Z face
+    {0.5f, -0.5f, -0.5f}, {-0.5f, -0.5f, -0.5f}, {-0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, -0.5f},
+}};
+
+constexpr std::array<uint32_t, 36> kRtBoxIndices = {
+    0,  1,  2,  0,  2,  3,     // +X
+    4,  5,  6,  4,  6,  7,     // -X
+    8,  9,  10, 8,  10, 11,    // +Y
+    12, 13, 14, 12, 14, 15,    // -Y
+    16, 17, 18, 16, 18, 19,    // +Z
+    20, 21, 22, 20, 22, 23,    // -Z
+};
+constexpr uint32_t kRtBoxPrimitiveCount = 12;
+constexpr uint32_t kRtEntityInstanceCount = 6;  // entities_ (1 player + 4 enemies + 1 object)
+
+// Ray tracing entry points, resolved through vkGetDeviceProcAddr (no static
+// linking to beta/optional KHR RT symbols in the loader import library).
+struct RayTracingFunctions {
+    PFN_vkCreateAccelerationStructureKHR createAccelerationStructure = nullptr;
+    PFN_vkDestroyAccelerationStructureKHR destroyAccelerationStructure = nullptr;
+    PFN_vkGetAccelerationStructureBuildSizesKHR getBuildSizes = nullptr;
+    PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAccelerationStructures = nullptr;
+    PFN_vkGetAccelerationStructureDeviceAddressKHR getAccelerationStructureDeviceAddress =
+        nullptr;
+    PFN_vkGetBufferDeviceAddress getBufferDeviceAddress = nullptr;
+    // Loaded only to log that the ray tracing pipeline path is also available.
+    PFN_vkCreateRayTracingPipelinesKHR createRayTracingPipelines = nullptr;
+    PFN_vkCmdTraceRaysKHR cmdTraceRays = nullptr;
+    bool rayTracingPipelineAvailable = false;
+};
 
 // ---------------------------------------------------------------- state colours / entity factories
 
@@ -592,10 +663,12 @@ private:
         createRenderPass();
         createDescriptorSetLayout();
         createGraphicsPipeline();
-        createParticlePipeline();  // depends on renderPass_ + descriptorSetLayout_
-        createComputePipeline();   // depends on descriptorSetLayout_
+        createBackgroundPipeline();  // ray-traced floor, depends on renderPass_ + layout
+        createParticlePipeline();    // depends on renderPass_ + descriptorSetLayout_
+        createComputePipeline();     // depends on descriptorSetLayout_
         createFramebuffers();
         createCommandPool();
+        createRayTracingAccelerationStructures();  // BLAS + 2 TLAS slots (uses commandPool_)
         createTextureSampler();
         createTextures();
         createVertexBuffer();
@@ -876,8 +949,21 @@ private:
         // Bindless textures need descriptor indexing: a runtime-sized sampler2D[]
         // array, non-uniform indexing of sampled images and partially bound
         // descriptor arrays (unused slots stay unbound).
+        // Ray tracing (ray query) needs VK_KHR_acceleration_structure +
+        // VK_KHR_ray_query + bufferDeviceAddress + deferred host operations.
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAs{};
+        supportedAs.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{};
+        supportedRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        supportedRq.pNext = &supportedAs;
+        VkPhysicalDeviceRayTracingPipelineFeaturesKHR supportedRtp{};
+        supportedRtp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+        supportedRtp.pNext = &supportedRq;
         VkPhysicalDeviceVulkan12Features supported12{};
         supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        supported12.pNext = &supportedRtp;
         VkPhysicalDeviceFeatures2 supported2{};
         supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         supported2.pNext = &supported12;
@@ -902,18 +988,76 @@ private:
                 "for bindless textures");
         }
 
+        const bool rtExtensions =
+            deviceExtensionSupported(physicalDevice_,
+                                     VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+            deviceExtensionSupported(physicalDevice_, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+            deviceExtensionSupported(physicalDevice_,
+                                     VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+            deviceExtensionSupported(physicalDevice_,
+                                     VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+        std::cout << "\nRay tracing support (VK_KHR_ray_query):\n"
+                  << "  VK_KHR_acceleration_structure        = "
+                  << deviceExtensionSupported(
+                         physicalDevice_, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)
+                  << "\n"
+                  << "  VK_KHR_ray_query                     = "
+                  << deviceExtensionSupported(physicalDevice_, VK_KHR_RAY_QUERY_EXTENSION_NAME)
+                  << "\n"
+                  << "  VK_KHR_deferred_host_operations      = "
+                  << deviceExtensionSupported(physicalDevice_,
+                                             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)
+                  << "\n"
+                  << "  VK_KHR_buffer_device_address         = "
+                  << deviceExtensionSupported(physicalDevice_,
+                                             VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)
+                  << "\n"
+                  << "  accelerationStructure (feature)      = "
+                  << supportedAs.accelerationStructure << "\n"
+                  << "  rayQuery (feature)                   = " << supportedRq.rayQuery << "\n"
+                  << "  bufferDeviceAddress (Vulkan 1.2)     = "
+                  << supported12.bufferDeviceAddress << "\n"
+                  << "  rayTracingPipeline (feature)         = "
+                  << supportedRtp.rayTracingPipeline
+                  << " (not required: inline ray query path)\n";
+
+        if (!rtExtensions || !supportedAs.accelerationStructure || !supportedRq.rayQuery ||
+            !supported12.bufferDeviceAddress) {
+            throw std::runtime_error(
+                "Device does not support VK_KHR_ray_query + VK_KHR_acceleration_structure "
+                "requirements");
+        }
+
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR enabledAs{};
+        enabledAs.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        enabledAs.accelerationStructure = VK_TRUE;
+
+        VkPhysicalDeviceRayQueryFeaturesKHR enabledRq{};
+        enabledRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        enabledRq.rayQuery = VK_TRUE;
+        enabledRq.pNext = &enabledAs;
+
         VkPhysicalDeviceVulkan12Features enabled12{};
         enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         enabled12.descriptorIndexing = VK_TRUE;
         enabled12.runtimeDescriptorArray = VK_TRUE;
         enabled12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         enabled12.descriptorBindingPartiallyBound = VK_TRUE;
+        enabled12.bufferDeviceAddress = VK_TRUE;
+        enabled12.pNext = &enabledRq;
 
         VkPhysicalDeviceFeatures2 enabledFeatures{};
         enabledFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         enabledFeatures.pNext = &enabled12;
 
-        const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        const char* deviceExtensions[] = {
+            VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+            VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+            VK_KHR_RAY_QUERY_EXTENSION_NAME,
+            VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+            VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+        };
 
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -922,7 +1066,8 @@ private:
             static_cast<uint32_t>(queueCreateInfos.size());
         createInfo.pQueueCreateInfos = queueCreateInfos.data();
         createInfo.pEnabledFeatures = nullptr;  // features are passed via enabledFeatures
-        createInfo.enabledExtensionCount = 1;
+        createInfo.enabledExtensionCount =
+            static_cast<uint32_t>(std::size(deviceExtensions));
         createInfo.ppEnabledExtensionNames = deviceExtensions;
 
         check(vkCreateDevice(physicalDevice_, &createInfo, nullptr, &device_),
@@ -932,7 +1077,65 @@ private:
         vkGetDeviceQueue(device_, *queueFamilies_.present, 0, &presentQueue_);
 
         std::cout << "VkDevice created with VK_KHR_swapchain + descriptor indexing "
-                     "(bindless textures); queues retrieved.\n";
+                     "(bindless textures) + VK_KHR_acceleration_structure + "
+                     "VK_KHR_ray_query + VK_KHR_buffer_device_address; queues retrieved.\n";
+
+        loadRayTracingFunctions();
+    }
+
+    // Resolve the ray tracing / acceleration structure entry points through
+    // vkGetDeviceProcAddr (the KHR RT functions are not statically imported).
+    void loadRayTracingFunctions() {
+        auto load = [this](const char* name) {
+            return vkGetDeviceProcAddr(device_, name);
+        };
+        rt_.createAccelerationStructure =
+            reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(
+                load("vkCreateAccelerationStructureKHR"));
+        rt_.destroyAccelerationStructure =
+            reinterpret_cast<PFN_vkDestroyAccelerationStructureKHR>(
+                load("vkDestroyAccelerationStructureKHR"));
+        rt_.getBuildSizes = reinterpret_cast<PFN_vkGetAccelerationStructureBuildSizesKHR>(
+            load("vkGetAccelerationStructureBuildSizesKHR"));
+        rt_.cmdBuildAccelerationStructures =
+            reinterpret_cast<PFN_vkCmdBuildAccelerationStructuresKHR>(
+                load("vkCmdBuildAccelerationStructuresKHR"));
+        rt_.getAccelerationStructureDeviceAddress =
+            reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(
+                load("vkGetAccelerationStructureDeviceAddressKHR"));
+        rt_.getBufferDeviceAddress =
+            reinterpret_cast<PFN_vkGetBufferDeviceAddress>(load("vkGetBufferDeviceAddress"));
+        rt_.createRayTracingPipelines = reinterpret_cast<PFN_vkCreateRayTracingPipelinesKHR>(
+            load("vkCreateRayTracingPipelinesKHR"));
+        rt_.cmdTraceRays =
+            reinterpret_cast<PFN_vkCmdTraceRaysKHR>(load("vkCmdTraceRaysKHR"));
+
+        const bool coreOk = rt_.createAccelerationStructure != nullptr &&
+                            rt_.destroyAccelerationStructure != nullptr &&
+                            rt_.getBuildSizes != nullptr &&
+                            rt_.cmdBuildAccelerationStructures != nullptr &&
+                            rt_.getAccelerationStructureDeviceAddress != nullptr &&
+                            rt_.getBufferDeviceAddress != nullptr;
+        std::cout << "Ray tracing functions via vkGetDeviceProcAddr:\n"
+                  << "  vkCreateAccelerationStructureKHR        = "
+                  << (rt_.createAccelerationStructure != nullptr) << "\n"
+                  << "  vkCmdBuildAccelerationStructuresKHR     = "
+                  << (rt_.cmdBuildAccelerationStructures != nullptr) << "\n"
+                  << "  vkGetAccelerationStructureBuildSizesKHR = "
+                  << (rt_.getBuildSizes != nullptr) << "\n"
+                  << "  vkGetAccelerationStructureDeviceAddressKHR = "
+                  << (rt_.getAccelerationStructureDeviceAddress != nullptr) << "\n"
+                  << "  vkGetBufferDeviceAddress                = "
+                  << (rt_.getBufferDeviceAddress != nullptr) << "\n";
+        if (!coreOk) {
+            throw std::runtime_error(
+                "Failed to resolve VK_KHR_acceleration_structure / ray query entry points");
+        }
+        rt_.rayTracingPipelineAvailable =
+            rt_.createRayTracingPipelines != nullptr && rt_.cmdTraceRays != nullptr;
+        std::cout << "  vkCreateRayTracingPipelinesKHR / vkCmdTraceRaysKHR = "
+                  << (rt_.rayTracingPipelineAvailable ? "available (unused)" : "unavailable")
+                  << "\n";
     }
 
     // Step 6: swapchain with B8G8R8A8_SRGB and FIFO.
@@ -1168,18 +1371,21 @@ private:
         std::cout << "Render pass created (clear -> present).\n";
     }
 
-    // Descriptor set layout shared by the graphics, particle and compute pipelines:
-    //   binding 0 = camera UBO (vertex shader)
+    // Descriptor set layout shared by the graphics, background, particle, compute
+    // and ray query shaders:
+    //   binding 0 = camera UBO + orbiting light (vertex + fragment shaders)
     //   binding 1 = bindless combined image sampler array with kMaxTextures slots
     //               (fragment shader, runtime-sized sampler2D[], PARTIALLY_BOUND_BIT)
     //   binding 2 = particle storage buffer (compute shader writes, particle vertex
     //               shader reads; 16384 particles x 32 bytes)
+    //   binding 3 = top-level acceleration structure for VK_KHR_ray_query (sprite.frag,
+    //               background.frag; one TLAS per frame in flight)
     void createDescriptorSetLayout() {
         VkDescriptorSetLayoutBinding uboBinding{};
         uboBinding.binding = 0;
         uboBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         uboBinding.descriptorCount = 1;
-        uboBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        uboBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutBinding textureBinding{};
         textureBinding.binding = 1;
@@ -1194,34 +1400,41 @@ private:
         particleBinding.stageFlags =
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
+        VkDescriptorSetLayoutBinding tlasBinding{};
+        tlasBinding.binding = 3;
+        tlasBinding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        tlasBinding.descriptorCount = 1;
+        tlasBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
         const VkDescriptorSetLayoutBinding bindings[] = {
-            uboBinding, textureBinding, particleBinding,
+            uboBinding, textureBinding, particleBinding, tlasBinding,
         };
         const VkDescriptorBindingFlags bindingFlags[] = {
             0,
             VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
             0,
+            0,
         };
         VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{};
         bindingFlagsInfo.sType =
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-        bindingFlagsInfo.bindingCount = 3;
+        bindingFlagsInfo.bindingCount = 4;
         bindingFlagsInfo.pBindingFlags = bindingFlags;
 
         VkDescriptorSetLayoutCreateInfo layoutInfo{};
         layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         layoutInfo.pNext = &bindingFlagsInfo;
-        layoutInfo.bindingCount = 3;
+        layoutInfo.bindingCount = 4;
         layoutInfo.pBindings = bindings;
 
         check(vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr,
                                           &descriptorSetLayout_),
               "vkCreateDescriptorSetLayout");
-        std::cout << "Descriptor set layout created (0: camera UBO, 1: bindless "
-                     "sampler2D["
+        std::cout << "Descriptor set layout created (0: camera UBO + light "
+                     "(vertex+fragment), 1: bindless sampler2D["
                   << kMaxTextures
                   << "] runtime array (PARTIALLY_BOUND_BIT), 2: particle SSBO "
-                     "(vertex+compute)).\n";
+                     "(vertex+compute), 3: TLAS acceleration structure (fragment)).\n";
     }
 
     static VkVertexInputBindingDescription vertexBindingDescription() {
@@ -1378,6 +1591,116 @@ private:
         vkDestroyShaderModule(device_, vertModule, nullptr);
 
         std::cout << "Graphics pipeline created (push constants: 96-byte model + tint + textureIndex).\n";
+    }
+
+    // Step 6 (ray tracing): full-screen floor pass drawn before the sprites.
+    // background.frag casts one VK_KHR_ray_query shadow ray per pixel from the
+    // floor toward the orbiting light (TLAS, binding 3) and draws the ray-traced
+    // 2D shadows + warm light pool. No vertex buffer, no push constants.
+    void createBackgroundPipeline() {
+        const std::filesystem::path vertPath = findAsset("shaders/background.vert.spv");
+        const std::filesystem::path fragPath = findAsset("shaders/background.frag.spv");
+        std::cout << "Loading background shaders:\n  " << vertPath.string() << "\n  "
+                  << fragPath.string() << "\n";
+
+        VkShaderModule vertModule = createShaderModule(readFile(vertPath));
+        VkShaderModule fragModule = createShaderModule(readFile(fragPath));
+
+        VkPipelineShaderStageCreateInfo vertStage{};
+        vertStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        vertStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        vertStage.module = vertModule;
+        vertStage.pName = "main";
+
+        VkPipelineShaderStageCreateInfo fragStage{};
+        fragStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        fragStage.module = fragModule;
+        fragStage.pName = "main";
+
+        const VkPipelineShaderStageCreateInfo shaderStages[] = {vertStage, fragStage};
+
+        VkPipelineVertexInputStateCreateInfo vertexInput{};
+        vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+        inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+        VkPipelineViewportStateCreateInfo viewportState{};
+        viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        viewportState.viewportCount = 1;
+        viewportState.scissorCount = 1;
+
+        VkPipelineRasterizationStateCreateInfo rasterizer{};
+        rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rasterizer.depthClampEnable = VK_FALSE;
+        rasterizer.rasterizerDiscardEnable = VK_FALSE;
+        rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+        rasterizer.lineWidth = 1.0f;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
+        rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rasterizer.depthBiasEnable = VK_FALSE;
+
+        VkPipelineMultisampleStateCreateInfo multisampling{};
+        multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        multisampling.sampleShadingEnable = VK_FALSE;
+
+        VkPipelineColorBlendAttachmentState colorBlendAttachment{};
+        colorBlendAttachment.blendEnable = VK_FALSE;
+        colorBlendAttachment.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+        VkPipelineColorBlendStateCreateInfo colorBlending{};
+        colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        colorBlending.logicOpEnable = VK_FALSE;
+        colorBlending.attachmentCount = 1;
+        colorBlending.pAttachments = &colorBlendAttachment;
+
+        const VkDynamicState dynamicStates[] = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR,
+        };
+        VkPipelineDynamicStateCreateInfo dynamicState{};
+        dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynamicState.dynamicStateCount = 2;
+        dynamicState.pDynamicStates = dynamicStates;
+
+        VkPipelineLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layoutInfo.setLayoutCount = 1;
+        layoutInfo.pSetLayouts = &descriptorSetLayout_;
+        check(vkCreatePipelineLayout(device_, &layoutInfo, nullptr,
+                                     &backgroundPipelineLayout_),
+              "vkCreatePipelineLayout");
+
+        VkGraphicsPipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.stageCount = 2;
+        pipelineInfo.pStages = shaderStages;
+        pipelineInfo.pVertexInputState = &vertexInput;
+        pipelineInfo.pInputAssemblyState = &inputAssembly;
+        pipelineInfo.pViewportState = &viewportState;
+        pipelineInfo.pRasterizationState = &rasterizer;
+        pipelineInfo.pMultisampleState = &multisampling;
+        pipelineInfo.pColorBlendState = &colorBlending;
+        pipelineInfo.pDynamicState = &dynamicState;
+        pipelineInfo.layout = backgroundPipelineLayout_;
+        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.subpass = 0;
+        pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+
+        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+                                        nullptr, &backgroundPipeline_),
+              "vkCreateGraphicsPipelines");
+
+        vkDestroyShaderModule(device_, fragModule, nullptr);
+        vkDestroyShaderModule(device_, vertModule, nullptr);
+
+        std::cout << "Background pipeline created (full-screen floor, ray-traced 2D "
+                     "shadows, 3 vertices from gl_VertexIndex).\n";
     }
 
     VkShaderModule createShaderModule(const std::vector<char>& code) const {
@@ -2113,6 +2436,264 @@ private:
         slotFrameNumber_[slot] = 0;
     }
 
+    // ---------------------------------------------------------------- ray tracing (BLAS + TLAS)
+
+    // Buffer that can be referenced by a VkDeviceAddress (acceleration structure
+    // storage, scratch, build input geometry, instance buffer).
+    void createAddressableBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
+                                 VkMemoryPropertyFlags properties, VkBuffer& buffer,
+                                 VkDeviceMemory& memory) {
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = size;
+        bufferInfo.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer), "vkCreateBuffer");
+
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device_, buffer, &requirements);
+
+        VkMemoryAllocateFlagsInfo flagsInfo{};
+        flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.pNext = &flagsInfo;
+        allocInfo.allocationSize = requirements.size;
+        allocInfo.memoryTypeIndex =
+            findMemoryType(requirements.memoryTypeBits, properties);
+        check(vkAllocateMemory(device_, &allocInfo, nullptr, &memory), "vkAllocateMemory");
+        check(vkBindBufferMemory(device_, buffer, memory, 0), "vkBindBufferMemory");
+    }
+
+    VkDeviceAddress bufferAddress(VkBuffer buffer) const {
+        VkBufferDeviceAddressInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        info.buffer = buffer;
+        return rt_.getBufferDeviceAddress(device_, &info);
+    }
+
+    VkDeviceAddress accelerationStructureAddress(VkAccelerationStructureKHR as) const {
+        VkAccelerationStructureDeviceAddressInfoKHR info{};
+        info.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+        info.accelerationStructure = as;
+        return rt_.getAccelerationStructureDeviceAddress(device_, &info);
+    }
+
+    static VkDeviceAddress alignUp(VkDeviceAddress value, VkDeviceAddress alignment) {
+        return (value + alignment - 1) & ~(alignment - 1);
+    }
+
+    // Step 6: build the BLAS (tiny unit box = sprite quad extruded to thickness
+    // kRtBoxThickness) once, then create one TLAS slot per frame in flight. Each
+    // slot owns its mapped instance buffer (6 instances, written by the CPU each
+    // frame), its TLAS storage and its scratch buffer, so the two frames in flight
+    // never touch each other's acceleration structure memory. Total VRAM: a few KB.
+    void createRayTracingAccelerationStructures() {
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR asProperties{};
+        asProperties.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+        VkPhysicalDeviceProperties2 properties2{};
+        properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        properties2.pNext = &asProperties;
+        vkGetPhysicalDeviceProperties2(physicalDevice_, &properties2);
+        rtScratchAlignment_ =
+            std::max(1u, asProperties.minAccelerationStructureScratchOffsetAlignment);
+
+        // ---- BLAS -------------------------------------------------------------
+        const VkDeviceSize vertexBytes = sizeof(RtVertex) * kRtBoxVertices.size();
+        const VkDeviceSize indexBytes = sizeof(uint32_t) * kRtBoxIndices.size();
+        const VkMemoryPropertyFlags hostFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        createAddressableBuffer(
+            vertexBytes,
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            hostFlags, rtBoxVertexBuffer_, rtBoxVertexMemory_);
+        createAddressableBuffer(
+            indexBytes,
+            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            hostFlags, rtBoxIndexBuffer_, rtBoxIndexMemory_);
+
+        void* mapped = nullptr;
+        check(vkMapMemory(device_, rtBoxVertexMemory_, 0, vertexBytes, 0, &mapped),
+              "vkMapMemory");
+        std::memcpy(mapped, kRtBoxVertices.data(), static_cast<size_t>(vertexBytes));
+        vkUnmapMemory(device_, rtBoxVertexMemory_);
+        check(vkMapMemory(device_, rtBoxIndexMemory_, 0, indexBytes, 0, &mapped),
+              "vkMapMemory");
+        std::memcpy(mapped, kRtBoxIndices.data(), static_cast<size_t>(indexBytes));
+        vkUnmapMemory(device_, rtBoxIndexMemory_);
+
+        VkAccelerationStructureGeometryTrianglesDataKHR triangles{};
+        triangles.sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+        triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+        triangles.vertexData.deviceAddress = bufferAddress(rtBoxVertexBuffer_);
+        triangles.vertexStride = sizeof(RtVertex);
+        triangles.maxVertex = static_cast<uint32_t>(kRtBoxVertices.size()) - 1;
+        triangles.indexType = VK_INDEX_TYPE_UINT32;
+        triangles.indexData.deviceAddress = bufferAddress(rtBoxIndexBuffer_);
+
+        VkAccelerationStructureGeometryKHR blasGeometry{};
+        blasGeometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        blasGeometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        blasGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        blasGeometry.geometry.triangles = triangles;
+
+        VkAccelerationStructureBuildGeometryInfoKHR blasBuild{};
+        blasBuild.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+        blasBuild.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        blasBuild.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        blasBuild.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        blasBuild.geometryCount = 1;
+        blasBuild.pGeometries = &blasGeometry;
+
+        VkAccelerationStructureBuildSizesInfoKHR blasSizes{};
+        blasSizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+        rt_.getBuildSizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                          &blasBuild, &kRtBoxPrimitiveCount, &blasSizes);
+        blasSize_ = blasSizes.accelerationStructureSize;
+
+        createAddressableBuffer(blasSizes.accelerationStructureSize,
+                                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, blasBuffer_,
+                                blasMemory_);
+
+        VkAccelerationStructureCreateInfoKHR blasCreate{};
+        blasCreate.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+        blasCreate.buffer = blasBuffer_;
+        blasCreate.size = blasSizes.accelerationStructureSize;
+        blasCreate.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        check(rt_.createAccelerationStructure(device_, &blasCreate, nullptr, &blas_),
+              "vkCreateAccelerationStructureKHR");
+
+        createAddressableBuffer(blasSizes.buildScratchSize + rtScratchAlignment_,
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, blasScratchBuffer_,
+                                blasScratchMemory_);
+        blasBuild.dstAccelerationStructure = blas_;
+        blasBuild.scratchData.deviceAddress =
+            alignUp(bufferAddress(blasScratchBuffer_), rtScratchAlignment_);
+        VkAccelerationStructureBuildRangeInfoKHR blasRange{};
+        blasRange.primitiveCount = kRtBoxPrimitiveCount;
+        const VkAccelerationStructureBuildRangeInfoKHR* blasRanges[] = {&blasRange};
+
+        VkCommandBuffer cmd = beginSingleTimeCommands();
+        rt_.cmdBuildAccelerationStructures(cmd, 1, &blasBuild, blasRanges);
+        endSingleTimeCommands(cmd);
+        blasAddress_ = accelerationStructureAddress(blas_);
+
+        // ---- TLAS slots ---------------------------------------------------------
+        const VkDeviceSize instanceBytes =
+            sizeof(VkAccelerationStructureInstanceKHR) * kRtEntityInstanceCount;
+
+        VkAccelerationStructureGeometryInstancesDataKHR instancesData{};
+        instancesData.sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        instancesData.arrayOfPointers = VK_FALSE;
+
+        VkAccelerationStructureGeometryKHR tlasGeometry{};
+        tlasGeometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        tlasGeometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        tlasGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        tlasGeometry.geometry.instances = instancesData;
+
+        VkAccelerationStructureBuildGeometryInfoKHR tlasBuild{};
+        tlasBuild.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+        tlasBuild.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        tlasBuild.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        tlasBuild.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        tlasBuild.geometryCount = 1;
+        tlasBuild.pGeometries = &tlasGeometry;
+
+        VkAccelerationStructureBuildSizesInfoKHR tlasSizes{};
+        tlasSizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+        rt_.getBuildSizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
+                          &tlasBuild, &kRtEntityInstanceCount, &tlasSizes);
+        tlasSize_ = tlasSizes.accelerationStructureSize;
+        tlasScratchSize_ = tlasSizes.buildScratchSize;
+        tlasScratchAllocationSize_ = tlasScratchSize_ + rtScratchAlignment_;
+
+        for (TlasSlot& slot : tlasSlots_) {
+            createAddressableBuffer(
+                instanceBytes,
+                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                hostFlags, slot.instancesBuffer, slot.instancesMemory);
+            check(vkMapMemory(device_, slot.instancesMemory, 0, instanceBytes, 0,
+                              &slot.instancesMapped),
+                  "vkMapMemory");
+            slot.instancesAddress = bufferAddress(slot.instancesBuffer);
+
+            createAddressableBuffer(tlasSize_,
+                                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, slot.tlasBuffer,
+                                    slot.tlasMemory);
+            VkAccelerationStructureCreateInfoKHR tlasCreate{};
+            tlasCreate.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+            tlasCreate.buffer = slot.tlasBuffer;
+            tlasCreate.size = tlasSize_;
+            tlasCreate.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+            check(rt_.createAccelerationStructure(device_, &tlasCreate, nullptr, &slot.tlas),
+                  "vkCreateAccelerationStructureKHR");
+
+            createAddressableBuffer(tlasScratchAllocationSize_,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                    slot.scratchBuffer, slot.scratchMemory);
+            slot.scratchAddress =
+                alignUp(bufferAddress(slot.scratchBuffer), rtScratchAlignment_);
+        }
+
+        std::cout << "Ray tracing acceleration structures created:\n"
+                  << "  BLAS: unit thin box (sprite quad extruded, " << kRtBoxPrimitiveCount
+                  << " triangles, " << kRtBoxVertices.size() << " vertices), " << blasSize_
+                  << " bytes, scratch " << blasSizes.buildScratchSize
+                  << " bytes, deviceAddress = 0x" << std::hex << blasAddress_ << std::dec
+                  << "\n"
+                  << "  TLAS: " << kMaxFramesInFlight
+                  << " slots (1 per frame in flight), " << kRtEntityInstanceCount
+                  << " instances each, " << tlasSize_ << " bytes each, scratch "
+                  << tlasScratchSize_ << " bytes each, rebuilt every frame\n"
+                  << "  scratch offset alignment = " << rtScratchAlignment_ << " bytes\n";
+        std::cout << "[RT] active mode: VK_KHR_ray_query (inline ray query in fragment "
+                     "shaders, 1 ray/pixel, no ray tracing pipeline):\n"
+                     "     sprite.frag     -> per-pixel shadow ray + 2D direct lighting "
+                     "toward the orbiting light\n"
+                     "     background.frag -> per-pixel shadow ray on the floor (6 sprite "
+                     "boxes in the TLAS)\n";
+    }
+
+    // Step 6: rewrite the 6 TLAS instance descriptors for this frame slot from
+    // the current entity transforms (called after the slot's fence was waited on).
+    void updateTlasInstances(uint32_t frameIndex) {
+        auto* instances = static_cast<VkAccelerationStructureInstanceKHR*>(
+            tlasSlots_[frameIndex].instancesMapped);
+        for (uint32_t i = 0; i < kRtEntityInstanceCount; ++i) {
+            const Mat4 model = entityModelMatrix(entities_[i]);
+
+            VkAccelerationStructureInstanceKHR instance{};
+            // VkTransformMatrixKHR is row-major 3x4; Mat4 is column-major.
+            for (uint32_t row = 0; row < 3; ++row) {
+                for (uint32_t col = 0; col < 4; ++col) {
+                    instance.transform.matrix[row][col] = model.m[col][row];
+                }
+            }
+            // Thin slab around z = 0: keep the quad footprint/rotation/scale from
+            // the model matrix, fix the Z scale to the constant world thickness.
+            instance.transform.matrix[2][0] = 0.0f;
+            instance.transform.matrix[2][1] = 0.0f;
+            instance.transform.matrix[2][2] = kRtBoxThickness;
+            instance.transform.matrix[2][3] = 0.0f;
+            instance.instanceCustomIndex = i;
+            instance.mask = 0xFF;
+            instance.instanceShaderBindingTableRecordOffset = 0;
+            instance.flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+            instance.accelerationStructureReference = blasAddress_;
+            instances[i] = instance;
+        }
+    }
+
     // ---------------------------------------------------------------- uniform buffers + descriptor sets
 
     void createUniformBuffers() {
@@ -2132,7 +2713,8 @@ private:
                   "vkMapMemory");
         }
         std::cout << "Uniform buffers created: " << kMaxFramesInFlight << " x "
-                  << bufferSize << " bytes (camera viewProj, 1 update/frame).\n";
+                  << bufferSize
+                  << " bytes (camera viewProj + orbiting light, 1 update/frame).\n";
     }
 
     void createDescriptorPool() {
@@ -2143,11 +2725,13 @@ private:
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampledSlots},
             {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
+            {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+             static_cast<uint32_t>(kMaxFramesInFlight)},
         };
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        poolInfo.poolSizeCount = 3;
+        poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(poolSizes));
         poolInfo.pPoolSizes = poolSizes;
         poolInfo.maxSets = kMaxFramesInFlight;
 
@@ -2155,7 +2739,8 @@ private:
               "vkCreateDescriptorPool");
         std::cout << "Descriptor pool created (" << kMaxFramesInFlight << " sets, "
                   << sampledSlots << " sampled-image slots, " << kMaxFramesInFlight
-                  << " storage-buffer slots).\n";
+                  << " storage-buffer slots, " << kMaxFramesInFlight
+                  << " acceleration-structure slots).\n";
     }
 
     void createDescriptorSets() {
@@ -2197,7 +2782,15 @@ private:
             bufferInfo.offset = 0;
             bufferInfo.range = sizeof(CameraUBO);
 
-            VkWriteDescriptorSet writes[3]{};
+            // Binding 3: this frame slot's TLAS (written by vkCmdBuildAccelerationStructuresKHR
+            // in the same command buffer, read by the fragment shaders' ray queries).
+            VkWriteDescriptorSetAccelerationStructureKHR tlasInfo{};
+            tlasInfo.sType =
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+            tlasInfo.accelerationStructureCount = 1;
+            tlasInfo.pAccelerationStructures = &tlasSlots_[i].tlas;
+
+            VkWriteDescriptorSet writes[4]{};
 
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = descriptorSets_[i];
@@ -2223,11 +2816,19 @@ private:
             writes[2].descriptorCount = 1;
             writes[2].pBufferInfo = &particleInfo;
 
-            vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
+            writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[3].pNext = &tlasInfo;
+            writes[3].dstSet = descriptorSets_[i];
+            writes[3].dstBinding = 3;
+            writes[3].dstArrayElement = 0;
+            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            writes[3].descriptorCount = 1;
+
+            vkUpdateDescriptorSets(device_, 4, writes, 0, nullptr);
         }
         std::cout << "Descriptor sets written (UBO + " << textures_.size() << "/"
                   << kMaxTextures << " bindless texture slots + particle SSBO ("
-                  << particleInfo.range << " bytes) per set, "
+                  << particleInfo.range << " bytes) + TLAS per set, "
                   << (kMaxTextures - textures_.size()) << " texture slots left unbound).\n";
     }
 
@@ -2393,8 +2994,17 @@ private:
             camera_.fovYDegrees * kPi / 180.0f, viewAspect(),
             camera_.nearPlane, camera_.farPlane);
 
+        // Orbiting point light for the ray-traced 2D shadows / lighting (the
+        // light travels on an ellipse inside the visible gameplay plane).
+        const float lightAngle = simulationTime_ * kLightOrbitSpeed;
+        uboLight_.r = std::cos(lightAngle) * kLightOrbitRadiusX;
+        uboLight_.g = std::sin(lightAngle) * kLightOrbitRadiusY;
+        uboLight_.b = kLightIntensity;
+        uboLight_.a = simulationTime_;
+
         CameraUBO ubo{};
         ubo.viewProj = multiply(projection, view);
+        ubo.light = uboLight_;
         std::memcpy(uniformBuffersMapped_[frameIndex], &ubo, sizeof(ubo));
     }
 
@@ -2472,6 +3082,51 @@ private:
                              VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
                              &particleBarrier, 0, nullptr, 0, nullptr);
 
+        // ---- Ray tracing (step 6): rebuild this frame slot's TLAS -----------------
+        // The slot's previous frame already retired (fence waited in render()), so
+        // its mapped instance buffer and TLAS/scratch memory can be reused. The 6
+        // entity transforms come straight from the current game state; the TLAS is
+        // rebuilt compactly (6 instances) every frame.
+        updateTlasInstances(frameIndex);
+        TlasSlot& tlasSlot = tlasSlots_[frameIndex];
+
+        VkAccelerationStructureGeometryInstancesDataKHR tlasInstancesData{};
+        tlasInstancesData.sType =
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        tlasInstancesData.arrayOfPointers = VK_FALSE;
+        tlasInstancesData.data.deviceAddress = tlasSlot.instancesAddress;
+
+        VkAccelerationStructureGeometryKHR tlasGeometry{};
+        tlasGeometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        tlasGeometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        tlasGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        tlasGeometry.geometry.instances = tlasInstancesData;
+
+        VkAccelerationStructureBuildGeometryInfoKHR tlasBuild{};
+        tlasBuild.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+        tlasBuild.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+        tlasBuild.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        tlasBuild.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        tlasBuild.geometryCount = 1;
+        tlasBuild.pGeometries = &tlasGeometry;
+        tlasBuild.dstAccelerationStructure = tlasSlot.tlas;
+        tlasBuild.scratchData.deviceAddress = tlasSlot.scratchAddress;
+
+        VkAccelerationStructureBuildRangeInfoKHR tlasRange{};
+        tlasRange.primitiveCount = kRtEntityInstanceCount;
+        const VkAccelerationStructureBuildRangeInfoKHR* tlasRanges[] = {&tlasRange};
+        rt_.cmdBuildAccelerationStructures(commandBuffer, 1, &tlasBuild, tlasRanges);
+
+        // Make the freshly built TLAS visible to the fragment shader ray queries.
+        VkMemoryBarrier tlasBarrier{};
+        tlasBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        tlasBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        tlasBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        vkCmdPipelineBarrier(commandBuffer,
+                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
+                             &tlasBarrier, 0, nullptr, 0, nullptr);
+
         VkRenderPassBeginInfo renderPassInfo{};
         renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         renderPassInfo.renderPass = renderPass_;
@@ -2486,8 +3141,6 @@ private:
 
         vkCmdBeginRenderPass(commandBuffer, &renderPassInfo,
                              VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          graphicsPipeline_);
 
         VkViewport viewport{};
         viewport.x = 0.0f;
@@ -2502,6 +3155,18 @@ private:
         scissor.offset = {0, 0};
         scissor.extent = swapchainExtent_;
         vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+
+        // Ray-traced floor: one full-screen triangle, 1 shadow ray / pixel toward
+        // the orbiting light (background.frag, set 0 binding 3 = this slot's TLAS).
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          backgroundPipeline_);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                backgroundPipelineLayout_, 0, 1,
+                                &descriptorSets_[frameIndex], 0, nullptr);
+        vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          graphicsPipeline_);
 
         const VkDeviceSize offsets[] = {0};
         vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer_, offsets);
@@ -2643,7 +3308,8 @@ private:
         createImageViews();
         createRenderPass();
         createGraphicsPipeline();
-        createParticlePipeline();  // particle pipeline is tied to renderPass_
+        createBackgroundPipeline();  // ray-traced floor pipeline is tied to renderPass_
+        createParticlePipeline();    // particle pipeline is tied to renderPass_
         createFramebuffers();
         createRenderFinishedSemaphores();
 
@@ -2669,6 +3335,11 @@ private:
         std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
                      "(set 0 binding 2), compute updates them every frame, one instanced "
                      "draw renders them.\n";
+        std::cout << "  ray tracing: VK_KHR_ray_query inline in sprite.frag + "
+                     "background.frag (1 ray/pixel), BLAS = unit thin box, TLAS = "
+                  << kRtEntityInstanceCount
+                  << " entity instances rebuilt every frame, orbiting light "
+                     "(CameraUBO::light).\n";
 
         double previousTime = glfwGetTime();
         const double loopStart = previousTime;
@@ -2748,6 +3419,14 @@ private:
         if (particlePipelineLayout_ != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device_, particlePipelineLayout_, nullptr);
             particlePipelineLayout_ = VK_NULL_HANDLE;
+        }
+        if (backgroundPipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, backgroundPipeline_, nullptr);
+            backgroundPipeline_ = VK_NULL_HANDLE;
+        }
+        if (backgroundPipelineLayout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device_, backgroundPipelineLayout_, nullptr);
+            backgroundPipelineLayout_ = VK_NULL_HANDLE;
         }
         if (renderPass_ != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device_, renderPass_, nullptr);
@@ -2864,6 +3543,74 @@ private:
                 vkFreeMemory(device_, particleBufferMemory_, nullptr);
                 particleBufferMemory_ = VK_NULL_HANDLE;
             }
+
+            // Ray tracing (step 6): TLAS slots first, then BLAS + build inputs.
+            for (TlasSlot& slot : tlasSlots_) {
+                if (slot.instancesMapped != nullptr) {
+                    vkUnmapMemory(device_, slot.instancesMemory);
+                    slot.instancesMapped = nullptr;
+                }
+                if (slot.tlas != VK_NULL_HANDLE &&
+                    rt_.destroyAccelerationStructure != nullptr) {
+                    rt_.destroyAccelerationStructure(device_, slot.tlas, nullptr);
+                }
+                slot.tlas = VK_NULL_HANDLE;
+                if (slot.instancesBuffer != VK_NULL_HANDLE) {
+                    vkDestroyBuffer(device_, slot.instancesBuffer, nullptr);
+                }
+                if (slot.instancesMemory != VK_NULL_HANDLE) {
+                    vkFreeMemory(device_, slot.instancesMemory, nullptr);
+                }
+                if (slot.tlasBuffer != VK_NULL_HANDLE) {
+                    vkDestroyBuffer(device_, slot.tlasBuffer, nullptr);
+                }
+                if (slot.tlasMemory != VK_NULL_HANDLE) {
+                    vkFreeMemory(device_, slot.tlasMemory, nullptr);
+                }
+                if (slot.scratchBuffer != VK_NULL_HANDLE) {
+                    vkDestroyBuffer(device_, slot.scratchBuffer, nullptr);
+                }
+                if (slot.scratchMemory != VK_NULL_HANDLE) {
+                    vkFreeMemory(device_, slot.scratchMemory, nullptr);
+                }
+                slot = TlasSlot{};
+            }
+            if (blas_ != VK_NULL_HANDLE && rt_.destroyAccelerationStructure != nullptr) {
+                rt_.destroyAccelerationStructure(device_, blas_, nullptr);
+            }
+            blas_ = VK_NULL_HANDLE;
+            if (blasBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, blasBuffer_, nullptr);
+            }
+            if (blasMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, blasMemory_, nullptr);
+            }
+            if (blasScratchBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, blasScratchBuffer_, nullptr);
+            }
+            if (blasScratchMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, blasScratchMemory_, nullptr);
+            }
+            if (rtBoxVertexBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, rtBoxVertexBuffer_, nullptr);
+            }
+            if (rtBoxVertexMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, rtBoxVertexMemory_, nullptr);
+            }
+            if (rtBoxIndexBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, rtBoxIndexBuffer_, nullptr);
+            }
+            if (rtBoxIndexMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, rtBoxIndexMemory_, nullptr);
+            }
+            blasBuffer_ = VK_NULL_HANDLE;
+            blasMemory_ = VK_NULL_HANDLE;
+            blasScratchBuffer_ = VK_NULL_HANDLE;
+            blasScratchMemory_ = VK_NULL_HANDLE;
+            rtBoxVertexBuffer_ = VK_NULL_HANDLE;
+            rtBoxVertexMemory_ = VK_NULL_HANDLE;
+            rtBoxIndexBuffer_ = VK_NULL_HANDLE;
+            rtBoxIndexMemory_ = VK_NULL_HANDLE;
         }
 
         cleanupSwapchain();
@@ -2928,6 +3675,8 @@ private:
     VkDescriptorSetLayout descriptorSetLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline graphicsPipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout backgroundPipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline backgroundPipeline_ = VK_NULL_HANDLE;
     VkPipelineLayout particlePipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline particlePipeline_ = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> swapchainFramebuffers_;
@@ -2947,6 +3696,39 @@ private:
     uint64_t dispatchSamples_ = 0;
     float lastDeltaTime_ = 0.0f;
     float simulationTime_ = 0.0f;
+    Vec4 uboLight_{0.0f, 0.0f, kLightIntensity, 0.0f};  // orbiting light for RT shading
+
+    // Ray tracing (step 6): VK_KHR_ray_query. BLAS = unit thin box (12 triangles),
+    // one TLAS slot per frame in flight (6 entity instances, rebuilt every frame).
+    struct TlasSlot {
+        VkBuffer instancesBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory instancesMemory = VK_NULL_HANDLE;
+        void* instancesMapped = nullptr;
+        VkDeviceAddress instancesAddress = 0;
+        VkBuffer tlasBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory tlasMemory = VK_NULL_HANDLE;
+        VkAccelerationStructureKHR tlas = VK_NULL_HANDLE;
+        VkBuffer scratchBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory scratchMemory = VK_NULL_HANDLE;
+        VkDeviceAddress scratchAddress = 0;
+    };
+    RayTracingFunctions rt_;
+    uint32_t rtScratchAlignment_ = 256;
+    VkAccelerationStructureKHR blas_ = VK_NULL_HANDLE;
+    VkBuffer blasBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory blasMemory_ = VK_NULL_HANDLE;
+    VkDeviceSize blasSize_ = 0;
+    VkDeviceAddress blasAddress_ = 0;
+    VkBuffer blasScratchBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory blasScratchMemory_ = VK_NULL_HANDLE;
+    VkBuffer rtBoxVertexBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory rtBoxVertexMemory_ = VK_NULL_HANDLE;
+    VkBuffer rtBoxIndexBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory rtBoxIndexMemory_ = VK_NULL_HANDLE;
+    std::array<TlasSlot, kMaxFramesInFlight> tlasSlots_{};
+    VkDeviceSize tlasSize_ = 0;
+    VkDeviceSize tlasScratchSize_ = 0;
+    VkDeviceSize tlasScratchAllocationSize_ = 0;
 
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> commandBuffers_;

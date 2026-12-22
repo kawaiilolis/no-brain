@@ -4,10 +4,13 @@ Project C++20/CMake vẽ nhiều sprite có texture bằng Vulkan: bắt đầu 
 sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer camera + descriptor set**,
 **texture + sampler**, **input + vòng lặp game có delta time**, **nhiều sprite + camera +
 push constant**, **va chạm AABB + AI kẻ địch bằng FSM**, **nhiều texture bindless
-(descriptor indexing)** và **compute shader mô phỏng 16384 particle bằng GPU** — 1 player
-điều khiển bằng WASD / mũi tên + 4 enemy có trạng thái Idle/Patrol/Chase/Attack + 1 object
-xoay, mỗi loại dùng texture riêng trong một mảng `sampler2D[]`, cộng thêm đàn particle
-plasma/ember được compute pipeline độc lập cập nhật mỗi frame rồi vẽ bằng một instanced draw.
+(descriptor indexing)**, **compute shader mô phỏng 16384 particle bằng GPU** và **ray tracing
+bằng `VK_KHR_ray_query`** (bóng + ánh sáng 2D đổ từ một đèn quay quanh lên sàn và 6 sprite,
+1 ray/pixel) — 1 player điều khiển bằng WASD / mũi tên + 4 enemy có trạng thái
+Idle/Patrol/Chase/Attack + 1 object xoay, mỗi loại dùng texture riêng trong một mảng
+`sampler2D[]`, cộng thêm đàn particle plasma/ember được compute pipeline độc lập cập nhật
+mỗi frame rồi vẽ bằng một instanced draw, và một **BLAS/TLAS** cập nhật mỗi frame để đổ bóng
+ray-traced.
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -22,26 +25,29 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
 | Chạy thử | 120 frame + resize cửa sổ + test phím/FSM + visual test 3000 frame, không có thông báo validation nào |
-| Nội dung | 6 sprite (1 player + 4 enemy FSM + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend |
+| Nội dung | 6 sprite (1 player + 4 enemy FSM + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
-| Camera | 1 `CameraUBO` (`view * projection`, 64 byte) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle |
+| Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
+| Ray tracing | `VK_KHR_ray_query` inline trong `sprite.frag` + `background.frag` (**1 ray/pixel**), bật `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + `VK_KHR_deferred_host_operations` + `VK_KHR_buffer_device_address` + feature `accelerationStructure`, `rayQuery`, `bufferDeviceAddress`; BLAS = hộp mỏng đơn vị (12 tam giác, 2364 byte), 2 TLAS slot (mỗi frame-in-flight 1 cái, 6 instance, 1816 byte + scratch 1176 byte), rebuild mỗi frame; binding 3 = `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` (fragment) |
 | Model + tint + texture | Push constant 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte padding) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
 | AI / va chạm | 4 enemy FSM Idle/Patrol/Chase/Attack (C++ thuần trong `src/game.cpp`), AABB player–enemy, log `Hit` khi chồng lấn |
 | Compute particles | Compute pipeline riêng (`particle.comp`, 256 invocation/workgroup, 64 workgroup/frame), SSBO 16384 × 32 byte = 512 KiB (`HOST_VISIBLE \| DEVICE_LOCAL`), binding 2 (vertex + compute), barrier `COMPUTE → VERTEX`, push constant compute 96 byte |
 | Vẽ particle | `particle.vert` + `particle.frag`, 1 instanced draw `vkCmdDraw(4, 16384)` (triangle-strip quad đọc SSBO qua `gl_InstanceIndex`), additive blend, không cần vertex buffer |
-| Hiệu năng | Compute dispatch ~0.004 ms/frame (GPU timestamp), 1280×720 ~120 FPS (3000 frame: avg 0.004 ms, 119.7 FPS) |
+| Hiệu năng | Compute dispatch ~0.004 ms/frame (GPU timestamp), 1280×720 ~117–121 FPS kể cả ray query (120 frame: 0.989 s = 121.3 FPS; 3000 frame visual test: avg 0.004 ms, 119.8 FPS) |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ## Cấu trúc
 
 ```
 vulkan_and_game/
-├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc, copy shader/texture
+├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (7 shader), copy shader/texture
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
-│   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO viewProj + push constant model + textureIndex
-│   ├── sprite.frag         # sample textures[textureIndex] (bindless), nhân tint theo trạng thái FSM (xám/xanh/vàng/đỏ)
+│   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO (viewProj + light) + push constant; xuất world pos cho ray query
+│   ├── sprite.frag         # sample textures[textureIndex] (bindless), tint FSM, ray query 1 tia/pixel tới đèn (bóng + chiếu sáng 2D)
+│   ├── background.vert     # full-screen triangle, unproject NDC → world XY trên mặt phẳng z = 0
+│   ├── background.frag     # sàn ray-traced: 1 shadow ray/pixel tới đèn qua TLAS, vẽ vùng sáng + bóng đổ
 │   ├── particle.comp       # compute: cập nhật pos/vel cho 16384 particle trong SSBO (hút về player, nổ khi Attack, dội biên)
 │   ├── particle.vert       # instanced quad: đọc particle SSBO qua gl_InstanceIndex, nhân camera.viewProj
 │   └── particle.frag       # đĩa sáng mềm thủ tục (không cần texture), additive blend
@@ -57,7 +63,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 8 phần mở rộng (Vulkan + game loop + compute particles)
+    ├── main.cpp            # toàn bộ 10 bước + 9 phần mở rộng (Vulkan + game loop + compute particles + ray tracing)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, updateEnemy (FSM)
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
@@ -107,6 +113,13 @@ thái `Attack`, sóng xung kích đẩy các particle gần đó bật ra ngoài
 va chạm/FSM. Mỗi frame console in `[Particles] frame N: 16384 particles, 64x256 workgroups,
 compute dispatch = 0.004 ms (GPU)`; khi thoát in `Particle summary: ...` (avg/min/max dispatch
 + FPS).
+
+Nền màn hình là một **sàn ray-traced** (Mở rộng 9): một đèn điểm màu cam chạy theo quỹ đạo
+elip quanh vùng chơi, tạo vùng sáng ấm trên sàn; mỗi sprite (player, 4 enemy, object) là một
+hộp mỏng trong **TLAS** nên đổ **bóng ray-traced** sắc nét kéo dài theo hướng ngược với đèn.
+Bản thân mỗi sprite cũng được chiếu sáng 2D bằng ray query (mặt hướng về đèn sáng hơn, phần
+bị vật khác che chỉ còn ánh sáng môi trường). Log khởi động in `[RT] active mode: ...` và
+thông số BLAS/TLAS.
 
 Hoặc bằng PowerShell:
 
@@ -1096,6 +1109,250 @@ gl_Position = camera.viewProj * vec4(p.pos + corner * p.size, 0.0, 1.0);
 
 ---
 
+## Mở rộng 9 — Ray Tracing (`VK_KHR_ray_query`): bóng và ánh sáng 2D
+
+Bước này thêm **ray tracing inline bằng `VK_KHR_ray_query`** (không cần ray tracing pipeline /
+shader binding table) để đổ **bóng ray-traced** và **chiếu sáng 2D** cho đúng 6 entity hiện có
+(1 player + 4 enemy + 1 object) trên nền sàn. Mỗi fragment của sàn và của sprite bắn **đúng 1
+tia** tới một đèn điểm màu cam đang quay quanh vùng chơi; rasterization, bindless textures,
+compute particle, FSM/AABB, input và resize giữ nguyên.
+
+### Bước 0 — Kiểm tra khả năng RT trước khi sửa code
+
+Đã chạy một probe độc lập (`vkGetPhysicalDeviceFeatures2` + `vkEnumerateDeviceExtensionProperties`
++ `vkGetDeviceProcAddr`, không đụng tới project) và log kết quả trên máy này:
+
+| Hạng mục | Kết quả |
+|---|---|
+| Header (`vulkan_core.h`, `VK_HEADER_VERSION = 370`) | Có đủ macro + prototype cho `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_ray_tracing_pipeline`, `VK_KHR_deferred_host_operations` |
+| Loader / device | Loader 1.4.363, AMD Radeon RX 7600 API 1.4.367, 226 device extension |
+| Extension | `VK_KHR_acceleration_structure` ✓, `VK_KHR_ray_query` ✓, `VK_KHR_ray_tracing_pipeline` ✓, `VK_KHR_deferred_host_operations` ✓, `VK_KHR_buffer_device_address` ✓ |
+| Feature | `accelerationStructure = 1`, `rayQuery = 1`, `rayTracingPipeline = 1`, `bufferDeviceAddress = 1`, `descriptorBindingAccelerationStructureUpdateAfterBind = 1`, `rayTraversalPrimitiveCulling = 1` |
+| AS properties | `maxGeometryCount = 16777216`, `maxInstanceCount = 16777216`, `maxPrimitiveCount = 536870912`, `minAccelerationStructureScratchOffsetAlignment = 256`, queue family 0 (graphics+compute+transfer) có 8 queue |
+| Hàm RT qua `vkGetDeviceProcAddr` | **0 hàm thiếu**: `vkCreateAccelerationStructureKHR`, `vkDestroyAccelerationStructureKHR`, `vkGetAccelerationStructureBuildSizesKHR`, `vkCmdBuildAccelerationStructuresKHR`, `vkGetAccelerationStructureDeviceAddressKHR`, `vkGetBufferDeviceAddress`, `vkCreateRayTracingPipelinesKHR`, `vkCmdTraceRaysKHR`, … |
+| Logical device thử với 5 extension RT | `vkCreateDevice` → `VK_SUCCESS (0)` |
+| Kết luận | `RAY_TRACING_AVAILABLE=YES` → đủ điều kiện triển khai |
+
+Trong app (`createLogicalDevice()`), nếu thiếu bất kỳ extension/feature nào ở trên thì chương
+trình ném lỗi rõ ràng (`Device does not support VK_KHR_ray_query ...`) thay vì chạy tiếp sai.
+
+### Extension, feature và hàm RT trong `src/main.cpp`
+
+- Bật 4 extension lúc tạo device: `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`,
+  `VK_KHR_deferred_host_operations`, `VK_KHR_buffer_device_address` (giữ `VK_KHR_swapchain`).
+- Chuỗi feature qua `pNext`: `VkPhysicalDeviceFeatures2` → `VkPhysicalDeviceVulkan12Features`
+  (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`,
+  `descriptorBindingPartiallyBound`, **`bufferDeviceAddress`**) → `VkPhysicalDeviceRayQueryFeaturesKHR`
+  (`rayQuery = VK_TRUE`) → `VkPhysicalDeviceAccelerationStructureFeaturesKHR`
+  (`accelerationStructure = VK_TRUE`). Feature `rayTracingPipeline` cũng có trên RX 7600
+  nhưng **không bật** vì không dùng.
+- Các hàm RT được resolve động qua `vkGetDeviceProcAddr` trong `loadRayTracingFunctions()`
+  (`RayTracingFunctions rt_`), không link tĩnh vào import library của loader; app cũng log
+  luôn `vkCreateRayTracingPipelinesKHR / vkCmdTraceRaysKHR = available (unused)`.
+- Log khởi động:
+
+```
+Ray tracing support (VK_KHR_ray_query):
+  VK_KHR_acceleration_structure        = 1
+  VK_KHR_ray_query                     = 1
+  VK_KHR_deferred_host_operations      = 1
+  VK_KHR_buffer_device_address         = 1
+  accelerationStructure (feature)      = 1
+  rayQuery (feature)                   = 1
+  bufferDeviceAddress (Vulkan 1.2)     = 1
+  rayTracingPipeline (feature)         = 1 (not required: inline ray query path)
+...
+Ray tracing functions via vkGetDeviceProcAddr:
+  vkCreateAccelerationStructureKHR        = 1
+  vkCmdBuildAccelerationStructuresKHR     = 1
+  vkGetAccelerationStructureBuildSizesKHR = 1
+  vkGetAccelerationStructureDeviceAddressKHR = 1
+  vkGetBufferDeviceAddress                = 1
+```
+
+### BLAS + TLAS: hộp mỏng cho sprite, 2 slot theo frame-in-flight
+
+- **BLAS** (`blas_`, tạo 1 lần trong `createRayTracingAccelerationStructures()`):
+  một **hộp đơn vị `[-0.5, 0.5]³`** gồm 6 mặt × 4 đỉnh = 24 đỉnh, 12 tam giác
+  (`kRtBoxVertices` / `kRtBoxIndices`, winding CCW nhìn từ ngoài → pháp tuyến hướng ra ngoài).
+  Dùng hộp mỏng thay vì quad phẳng vì quad nằm trong mặt phẳng `z = 0` sẽ không cắt được tia
+  cũng nằm trong `z = 0`; hộp dày `kRtBoxThickness = 0.12` (bán kính ±0.06 quanh `z = 0`) vẫn
+  giữ đúng footprint/xoay/scale của sprite. Vertex/index buffer là host-visible coherent
+  (`ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | SHADER_DEVICE_ADDRESS_BIT`),
+  upload 1 lần rồi build bằng `vkCmdBuildAccelerationStructuresKHR` trong một-time command
+  buffer. Kích thước thực tế trên RX 7600: **2364 byte**, scratch **2176 byte**.
+- **TLAS**: `tlasSlots_[kMaxFramesInFlight]` — mỗi frame-in-flight có **một TLAS riêng**
+  (`1816 byte`, scratch `1176 byte`, scratch căn lên bội số `minAccelerationStructureScratchOffsetAlignment
+  = 256 byte`), instance buffer host-visible coherent (`6 × sizeof(VkAccelerationStructureInstanceKHR)`),
+  và TLAS storage device-local. Tổng VRAM cho toàn bộ RT chỉ vài KiB.
+- **`updateTlasInstances(frameIndex)`**: mỗi frame ghi lại đủ **6 instance** (entities_[0..5])
+  từ `entityModelMatrix(entity)` (T·Rz·S) — ma trận `Mat4` column-major được chuyển sang
+  `VkTransformMatrixKHR` row-major 3×4 (`matrix[row][col] = model.m[col][row]`), hàng Z được
+  thay bằng `(0, 0, kRtBoxThickness, 0)` để giữ độ dày cố định; `instanceCustomIndex = i`,
+  `mask = 0xFF`, `flags = VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR`,
+  `accelerationStructureReference = blasAddress_`.
+- **Rebuild mỗi frame** (không refit): gọi trong `recordCommandBuffer()` sau khi fence của slot
+  đã được chờ (an toàn ghi đè instance buffer + TLAS của slot đó), bằng
+  `vkCmdBuildAccelerationStructuresKHR(commandBuffer, 1, &tlasBuild, tlasRanges)` với
+  `VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR`, `VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR`,
+  `primitiveCount = 6`. Ngay sau đó là barrier:
+
+```cpp
+VkMemoryBarrier asBarrier{};
+asBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+asBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &asBarrier, 0, nullptr, 0, nullptr);
+```
+
+- Log khởi động:
+
+```
+Ray tracing acceleration structures created:
+  BLAS: unit thin box (sprite quad extruded, 12 triangles, 24 vertices), 2364 bytes, scratch 2176 bytes, deviceAddress = 0x205360000
+  TLAS: 2 slots (1 per frame in flight), 6 instances each, 1816 bytes each, scratch 1176 bytes each, rebuilt every frame
+  scratch offset alignment = 256 bytes
+[RT] active mode: VK_KHR_ray_query (inline ray query in fragment shaders, 1 ray/pixel, no ray tracing pipeline):
+     sprite.frag     -> per-pixel shadow ray + 2D direct lighting toward the orbiting light
+     background.frag -> per-pixel shadow ray on the floor (6 sprite boxes in the TLAS)
+```
+
+### Descriptor binding 3 (TLAS) + `CameraUBO` có đèn quay quanh
+
+- **Descriptor set layout** thêm binding 3: `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`,
+  `descriptorCount = 1`, stage `VK_SHADER_STAGE_FRAGMENT_BIT` (chỉ fragment shader dùng ray
+  query). `bindingCount = 4`, `bindingFlags = {0, PARTIALLY_BOUND_BIT, 0, 0}`. Binding 0
+  (camera UBO) đổi stage thành `VERTEX | FRAGMENT` vì `sprite.frag`/`background.frag` đọc
+  `camera.light`.
+- **Descriptor pool**: thêm `kMaxFramesInFlight = 2` slot `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR`.
+- **`createDescriptorSets()`**: mỗi set ghi thêm `VkWriteDescriptorSet` cho binding 3 với
+  `pNext = &VkWriteDescriptorSetAccelerationStructureKHR{1, &tlasSlots_[i].tlas}` — set của
+  frame slot nào trỏ đúng TLAS của slot đó (cùng command buffer build TLAS rồi mới bind set).
+- **`CameraUBO`** mở rộng từ 64 lên **80 byte**: `mat4 viewProj` (offset 0) + `vec4 light`
+  (offset 64): `xy` = vị trí đèn trong mặt phẳng `z = 0`, `z` = intensity, `w` = `simulationTime_`.
+  `static_assert(sizeof == 80)`, `offsetof(light) == 64`. `particle.vert`, `sprite.vert`,
+  `sprite.frag`, `background.vert`, `background.frag` đều khai báo block GLSL 80 byte này.
+- **Đèn quay quanh** trong `updateCameraUBO()` (1 lần/frame, mỗi frame-in-flight 1 UBO):
+  `x = 1.38 · cos(t · 0.55)`, `y = 0.66 · sin(t · 0.55)` (`kLightOrbitSpeed = 0.55 rad/s`,
+  `kLightOrbitRadiusX = 1.38`, `kLightOrbitRadiusY = 0.66`, `kLightIntensity = 1.0`) — đèn đi
+  hết một vòng elip trong ~11.4 s, nên bóng trên sàn và hướng sáng trên sprite thay đổi liên tục.
+
+### Shader: 1 ray query / pixel trong `background.frag` và `sprite.frag`
+
+Cả 2 shader dùng `#version 460` + `#extension GL_EXT_ray_query : enable`, khai báo
+`layout(set = 0, binding = 3) uniform accelerationStructureEXT tlas;`. Không có `discard`.
+
+**`background.vert` + `background.frag` — sàn ray-traced:**
+
+- `backgroundPipeline_` (tạo trong `createBackgroundPipeline()`, gọi trong `initVulkan()` và
+  `recreateSwapchain()` vì gắn với `renderPass_`): full-screen triangle 3 đỉnh sinh từ
+  `gl_VertexIndex` (`(-1,-1) (3,-1) (-1,3)`), **không vertex buffer**, không push constant,
+  blend tắt (vẽ nền đục đầu tiên trong render pass).
+- `background.vert`: lấy `ndc` → unproject `invViewProj * vec4(ndc, 0.0, 1.0)` (near) và
+  `vec4(ndc, 1.0, 1.0)` (far), nội suy tia near→far rồi cắt mặt phẳng `z = 0`:
+  `fragWorldPos = (nearPoint + t · ray).xy`. Nhờ vậy mỗi pixel biết đúng điểm sàn world-space
+  bên dưới nó (không phụ thuộc độ sâu trung gian).
+- `background.frag`: từ `fragWorldPos` bắn **1 shadow ray** tới `camera.light.xy`:
+
+```glsl
+rayQueryEXT rq;
+rayQueryInitializeEXT(rq, tlas,
+                      gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT |
+                          gl_RayFlagsTerminateOnFirstHitEXT,
+                      0xFF, vec3(fragWorldPos, 0.0), 0.0, lightDir,
+                      max(lightDist - 0.02, 0.0));
+while (rayQueryProceedEXT(rq)) {}
+const bool occluded = rayQueryGetIntersectionTypeEXT(rq, true) !=
+                      gl_RayQueryCommittedIntersectionNoneEXT;
+```
+
+  `rtShadow = occluded ? 0.0 : 1.0`. Sàn có checker tối nhẹ (`floorColor` ~0.005–0.027 linear
+  vì swapchain sRGB); vùng sáng ấm quanh đèn `lightColor · pool · mix(0.07, 1.0, rtShadow) ·
+  intensity · 0.28` với `pool = 1 / (1 + 1.6·d²)`. Chỗ nào tia bị hộp sprite khác chặn thì chỉ
+  còn 7% cường độ sáng → **bóng tối sắc nét kéo dài ngược hướng đèn**. Điểm sàn nằm ngay dưới
+  sprite (bên trong hộp của chính nó) không tự đổ bóng vì tia đi ra qua mặt sau (bị
+  `gl_RayFlagsCullBackFacingTrianglesEXT` bỏ qua).
+
+**`sprite.vert` + `sprite.frag` — chiếu sáng 2D trên sprite:**
+
+- `sprite.vert` xuất thêm `fragLocalPos` (toạ độ quad `[-0.5, 0.5]`) và `fragWorldPos`
+  (`(pc.model * vec4(inPosition, 0, 1)).xy`), tính từ cùng model matrix với `gl_Position`.
+- `sprite.frag`: sau khi sample bindless texture + tint FSM như cũ, bắn **1 ray** từ
+  `(fragWorldPos, 0)` tới đèn với cùng bộ flag (gốc tia nằm trong hộp của chính sprite nên chỉ
+  mặt thoát ra là back-face bị cull → không tự che chính mình, chỉ bị vật khác che). Kết quả
+  `rtShadow` + hướng sáng trong local space (`transpose(mat3(pc.model)) * lightDir`) được dùng
+  để chiếu sáng một **pseudo-normal dome** `normalize(vec3(localXY · 0.9, 0.55))`:
+  `facing = 0.5 + 0.5·dot(normal, toLightLocal.xy)`, `falloff = 1 / (1 + 0.30·d²)`,
+  `shade = ambient(0.38, 0.42, 0.56) + lightColor(1.00, 0.90, 0.72) · facing · 1.05 · falloff ·
+  intensity · rtShadow`; màu cuối `rgb * shade`. Mặt sprite hướng về đèn sáng hơn, mặt xa tối
+  hơn, và khi bị vật khác chặn tia thì chỉ còn ánh sáng môi trường xanh lạnh.
+
+### Luồng 1 frame sau khi thêm RT
+
+```
+recordCommandBuffer(frameIndex):
+    compute dispatch particles (như cũ) + barrier COMPUTE -> VERTEX
+    updateTlasInstances(frameIndex)              -- CPU ghi 6 instance từ transform entity hiện tại
+    vkCmdBuildAccelerationStructuresKHR          -- rebuild TLAS của slot frameIndex (6 instance)
+    barrier ACCELERATION_STRUCTURE_BUILD write -> FRAGMENT read
+    render pass:
+        backgroundPipeline_  + descriptorSets_[frameIndex] -> vkCmdDraw(3, 1, 0, 0)   -- sàn + ray query
+        graphicsPipeline_    + descriptorSets_[frameIndex] -> 6 × vkCmdDrawIndexed       -- sprite + ray query
+        particlePipeline_    + descriptorSets_[frameIndex] -> vkCmdDraw(4, 16384)          -- particle (không RT)
+    end render pass
+```
+
+### Kiểm chứng
+
+- `build.bat`: build sạch, **0 warning** (GCC `-Wall -Wextra`); **7** shader SPIR-V được
+  compile (`sprite.vert/frag`, `background.vert/frag`, `particle.comp/vert/frag`).
+- `run.bat --frames 120`: exit 0, **0** dòng `[Vulkan WARNING/ERROR]`; log đủ phần
+  `Ray tracing support`, `Ray tracing functions via vkGetDeviceProcAddr`,
+  `Ray tracing acceleration structures created`, `[RT] active mode: VK_KHR_ray_query ...`;
+  120 dòng `[Particles]` với dispatch avg **0.004 ms** (min 0.003, max 0.027); tổng kết 120
+  samples, wall 0.989 s = **121.3 FPS** (bước 5: 121.3–121.9 FPS — chênh lệch trong nhiễu đo).
+- Resize cửa sổ (300 frame ẩn, đổi sang 900×600): `Swapchain recreated for 884x561` (2 lần),
+  0 WARNING/ERROR, 300 samples, avg 0.004 ms, 2.528 s = **118.7 FPS** — `backgroundPipeline_`
+  được tạo lại cùng swapchain; BLAS/TLAS/descriptor set dùng TLAS giữ nguyên.
+- Visual test 3000 frame (cùng kịch bản WASD + chụp ảnh của Mở rộng 6–8): 0 WARNING/ERROR,
+  log FSM/Hit giống hệt bước 4–5 (`Idle -> Patrol` ×4, enemy[2]/enemy[3] `Patrol -> Chase ->
+  Attack -> Chase -> Patrol`, `Hit: player-enemy[2]`, `Hit: player-enemy[3]`), 3000 dòng
+  `[Particles]`, tổng kết avg **0.004 ms** (min 0.003, max 0.034), 3000 frame / 25.052 s =
+  **119.8 FPS** (bước 5: 119.7 FPS — ray query gần như không tốn thêm thời gian đo được ở
+  mức ~120 FPS). Ảnh chụp xác nhận: sàn tối với vùng sáng ấm ôm quanh đèn đang chạy theo elip;
+  player, 4 enemy và object đều đổ **bóng tối sắc nét** kéo dài trên sàn (bóng đổi hướng liên
+  tục khi đèn quay, ví dụ ảnh `patrol` đèn ở giữa trên → bóng đổ xuống, ảnh `attack` đèn lệch
+  trái → bóng player/enemy đổ chéo sang phải); sprite hướng về đèn sáng hơn; đồng thời
+  particle, 4 texture bindless và màu FSM (xám/xanh/vàng/đỏ) giữ nguyên.
+- Lỗi đã gặp và sửa trong lúc làm (ghi lại để tham khảo):
+  1. `glslc`/glslang 16.7 với `#version 450` báo `'rayQueryEXT' : undeclared identifier` →
+     đổi 2 shader RT sang **`#version 460`** (vẫn `--target-env=vulkan1.3`).
+  2. `gl_RayFlagsCullBackFaceEXT` là hằng của ray tracing pipeline, không có trong ray query →
+     dùng **`gl_RayFlagsCullBackFacingTrianglesEXT`**.
+  3. `background.vert` ban đầu unproject tại `ndc.z = 0.5` (mặt phẳng trung gian) → toạ độ sàn
+     bị co theo độ sâu nên cả màn hình sáng đều, không thấy bóng; sửa bằng nội suy tia
+     near→far rồi cắt `z = 0`.
+  4. `static_assert(sizeof(CameraUBO) == 64)` cũ được thay bằng kiểm tra 80 byte + offset 64.
+
+### Ghi chú / giới hạn
+
+- Đúng **1 tia / pixel** cho mỗi fragment sàn và mỗi fragment sprite (không lấy mẫu nhiều tia),
+  nên bóng là bóng cứng (hard shadow) và viền bóng hơi răng cưa nhẹ; không có denoise hay
+  reflection phức tạp. Sprite được chiếu sáng bằng pseudo-normal dome 2D thay vì pháp tuyến hình
+  học thật (quad phẳng).
+- Không dùng ray tracing pipeline / SBT (`vkCreateRayTracingPipelinesKHR`, `vkCmdTraceRaysKHR`
+  chỉ được resolve và log là `available (unused)`); toàn bộ RT nằm inline trong fragment shader.
+- TLAS được **rebuild** mỗi frame (6 instance) vì yêu cầu là cập nhật theo transform entity;
+  với 6 vật thể chi phí không đáng kể. Nếu số vật thể tăng nhiều có thể chuyển sang
+  `MODE_UPDATE` (refit) hoặc chỉ rebuild khi transform đổi.
+- Particle không nằm trong TLAS (không đổ bóng) để giữ TLAS nhỏ và tránh 16384 instance mỗi
+  frame; đèn không đổ bóng cho chính nó.
+- Hằng số tinh chỉnh: `kLightOrbitSpeed`, `kLightOrbitRadiusX/Y`, `kLightIntensity`,
+  `kRtBoxThickness` trong `src/main.cpp`; màu sàn/bóng trong `background.frag`; công thức
+  chiếu sáng sprite trong `sprite.frag`.
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:
@@ -1127,4 +1384,7 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 | `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
 | `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
 | `SPIR-V Capability DemoteToHelperInvocation was declared...` | `discard` trong fragment shader biên dịch với `--target-env=vulkan1.3` cần feature `shaderDemoteToHelperInvocation`; `particle.frag` không dùng `discard` (xuất 0 ngoài hình tròn, additive blend) |
+| `'rayQueryEXT' : undeclared identifier` khi compile shader RT | glslang/glslc 16.7 cần `#version 460` (không phải 450) cùng `#extension GL_EXT_ray_query : enable` và `--target-env=vulkan1.3` |
+| `'gl_RayFlagsCullBackFaceEXT' : undeclared identifier` | Hằng này thuộc `GLSL_EXT_ray_tracing`; với `GL_EXT_ray_query` dùng `gl_RayFlagsCullBackFacingTrianglesEXT` |
+| `Device does not support VK_KHR_ray_query ...` | Driver/GPU không expose RT extension hoặc feature `rayQuery`/`accelerationStructure`/`bufferDeviceAddress`; kiểm tra `vulkaninfo | findstr /i "ray_query acceleration_structure"` và cập nhật driver |
 | Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |
