@@ -12,10 +12,15 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
 } camera;
 
-// Per-sprite push constants (80 bytes): model matrix + state tint colour.
+// Per-sprite push constants (96 bytes): model matrix + state tint colour +
+// bindless texture index (the fragment shader samples textures[textureIndex]).
 layout(push_constant) uniform PushConstants {
     mat4 model;
     vec4 tint;
+    int textureIndex;
+    int pad0;
+    int pad1;
+    int pad2;
 } pc;
 
 void main() {

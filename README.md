@@ -3,8 +3,10 @@
 Project C++20/CMake vẽ nhiều sprite có texture bằng Vulkan: bắt đầu từ 10 bước dựng tam giác,
 sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer camera + descriptor set**,
 **texture + sampler**, **input + vòng lặp game có delta time**, **nhiều sprite + camera +
-push constant** và **va chạm AABB + AI kẻ địch bằng FSM** (1 player điều khiển bằng
-WASD / mũi tên + 4 enemy có trạng thái Idle/Patrol/Chase/Attack + 1 object xoay).
+push constant**, **va chạm AABB + AI kẻ địch bằng FSM** và **nhiều texture bindless
+(descriptor indexing)** — 1 player điều khiển bằng WASD / mũi tên + 4 enemy có trạng thái
+Idle/Patrol/Chase/Attack + 1 object xoay, mỗi loại dùng texture riêng trong một mảng
+`sampler2D[]`.
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -19,9 +21,10 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
 | Chạy thử | 120 frame + resize cửa sổ + test phím/FSM, không có thông báo validation nào |
-| Nội dung | 6 sprite (1 player + 4 enemy FSM + 1 object) dùng chung texture `textures/sprite.png` (512×512 RGBA), alpha blend |
+| Nội dung | 6 sprite (1 player + 4 enemy FSM + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend |
+| Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection`, 64 byte) cập nhật 1 lần/frame, dùng chung cho mọi sprite |
-| Model + tint | Push constant 80 byte (`mat4 model` + `vec4 tint`) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
+| Model + tint + texture | Push constant 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte padding) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
 | AI / va chạm | 4 enemy FSM Idle/Patrol/Chase/Attack (C++ thuần trong `src/game.cpp`), AABB player–enemy, log `Hit` khi chồng lấn |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
@@ -33,16 +36,21 @@ vulkan_and_game/
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
-│   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO viewProj + push constant model
-│   └── sprite.frag         # sample sampler2D, nhân tint theo trạng thái FSM (xám/xanh/vàng/đỏ)
+│   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO viewProj + push constant model + textureIndex
+│   └── sprite.frag         # sample textures[textureIndex] (bindless), nhân tint theo trạng thái FSM (xám/xanh/vàng/đỏ)
 ├── textures/
-│   └── sprite.png          # sprite 512×512 RGBA (alpha)
+│   ├── player.png          # badge "V VULKAN" 512×512 RGBA — player (bindless slot 0)
+│   ├── enemy_idle.png      # badge "GUARD" vuông bo góc, xám trung tính — enemy Idle/Patrol (slot 1)
+│   ├── enemy_chase.png     # badge "CHASE" tròn, xám trung tính — enemy Chase/Attack (slot 2)
+│   ├── obstacle.png        # badge "OBSTACLE" bát giác cam — object xoay (slot 3)
+│   └── sprite.png          # texture đơn của Mở rộng 3 (giữ lại trong repo, không còn được load)
 ├── tools/
-│   └── generate_sprite.py  # script Pillow tạo lại sprite.png
+│   ├── generate_textures.py # script Pillow tạo 4 texture bindless
+│   └── generate_sprite.py   # script Pillow tạo sprite.png (Mở rộng 3)
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 6 phần mở rộng (Vulkan + game loop)
+    ├── main.cpp            # toàn bộ 10 bước + 7 phần mở rộng (Vulkan + game loop)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, updateEnemy (FSM)
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
@@ -71,12 +79,15 @@ nhanh hơn đi thẳng. Player luôn nằm trọn trong khung màn hình (bị c
 
 4 enemy đổi màu theo trạng thái FSM để quan sát khi chưa có UI:
 
-| Màu enemy | Trạng thái | Hành vi |
-|---|---|---|
-| Xám | `Idle` | Đứng yên tại `home`, sau `idleDuration` (0.9–1.8 s) chuyển sang Patrol |
-| Xanh | `Patrol` | Đi tuần tra qua lại trên làn `y = home.y`, trong đoạn `home.x ± patrolRange` |
-| Vàng | `Chase` | Player vào `detectRadius = 1.0` → đuổi theo player |
-| Đỏ | `Attack` | Player vào `attackRadius = 0.55` → dừng lại, scale nhấp nháy |
+| Màu enemy | Trạng thái | Texture | Hành vi |
+|---|---|---|---|
+| Xám | `Idle` | `enemy_idle.png` (GUARD) | Đứng yên tại `home`, sau `idleDuration` (0.9–1.8 s) chuyển sang Patrol |
+| Xanh | `Patrol` | `enemy_idle.png` (GUARD) | Đi tuần tra qua lại trên làn `y = home.y`, trong đoạn `home.x ± patrolRange` |
+| Vàng | `Chase` | `enemy_chase.png` (CHASE) | Player vào `detectRadius = 1.0` → đuổi theo player |
+| Đỏ | `Attack` | `enemy_chase.png` (CHASE) | Player vào `attackRadius = 0.55` → dừng lại, scale nhấp nháy |
+
+Player dùng `player.png` (badge "V VULKAN" nhiều màu), object xoay dùng `obstacle.png`
+(bát giác cam có chữ X) — 4 texture khác nhau rõ rệt, chọn qua bindless index (Mở rộng 7).
 
 Đi lại gần enemy để thấy `Patrol → Chase → Attack`, chạy ra xa quá `detectRadius` để thấy nó
 quay về `Patrol`. Console in `[FSM] enemy[i]: Old -> New (dist=...)` mỗi lần đổi trạng thái và
@@ -257,11 +268,14 @@ views + render pass + pipeline + framebuffers + render-finished semaphores.
 
 `shaders/sprite.vert` nhận vertex từ buffer: `inPosition` (location 0), `inColor` (1),
 `inTexCoord` (2). Vị trí được nhân với `camera.viewProj` (set 0, binding 0 — UBO camera)
-rồi với `pc.model` (push constant 80 byte — model của từng sprite):
+rồi với `pc.model` (push constant 96 byte — model của từng sprite, kèm `pc.tint` và
+`pc.textureIndex`):
 `gl_Position = camera.viewProj * pc.model * vec4(inPosition, 0.0, 1.0)`.
-`sprite.frag` sample `texSampler` (set 0, binding 1), nhân với màu vertex rồi với
-`pc.tint.rgb` — tint trắng cho player/object, tint trạng thái cho enemy. Enemy được khử màu
-nền trước khi nhân tint để màu Idle/Patrol/Chase/Attack đọc rõ trên texture xanh-tím.
+`sprite.frag` sample `textures[nonuniformEXT(pc.textureIndex)]` (set 0, binding 1 — mảng
+runtime `sampler2D[]` bindless, xem Mở rộng 7), nhân với màu vertex rồi với `pc.tint.rgb` —
+tint trắng cho player/object, tint trạng thái cho enemy. Texture enemy (`enemy_idle.png`,
+`enemy_chase.png`) có nền xám trung tính và shader vẫn khử màu trước khi nhân tint để màu
+Idle/Patrol/Chase/Attack đọc rõ (xám/xanh/vàng/đỏ).
 
 CMake dùng `glslc`:
 
@@ -279,9 +293,10 @@ glslc -fshader-stage=frag --target-env=vulkan1.3 sprite.frag -o sprite.frag.spv
 - Dynamic state `VIEWPORT` + `SCISSOR` (set lúc record command buffer).
 - Không depth/stencil, không cull; **alpha blend bật** (SRC_ALPHA / ONE_MINUS_SRC_ALPHA)
   để góc trong suốt của sprite hiển thị đúng.
-- Pipeline layout có 1 descriptor set layout (UBO camera + sampler) và 1 push constant
-  range: `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`, offset 0,
-  size `sizeof(PushConstants)` = 80 byte (`mat4 model` + `vec4 tint`).
+- Pipeline layout có 1 descriptor set layout (UBO camera + mảng bindless `sampler2D[8]`) và
+  1 push constant range: `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`,
+  offset 0, size `sizeof(PushConstants)` = 96 byte (`mat4 model` + `vec4 tint` +
+  `int32_t textureIndex` + 12 byte padding).
 
 ## Bước 9 — Command buffer + vòng lặp
 
@@ -292,9 +307,9 @@ begin render pass (clear màu nền 0.03, 0.03, 0.05)
 bind pipeline
 set viewport + scissor theo extent
 bind vertex buffer + index buffer (uint32)
-bind descriptor set của frame (UBO camera + sampler)
+bind descriptor set của frame (UBO camera + mảng bindless textures[8])
 for mỗi entity:
-    vkCmdPushConstants(model + tint, 80 byte, VERTEX|FRAGMENT)
+    vkCmdPushConstants(model + tint + textureIndex, 96 byte, VERTEX|FRAGMENT)
     vkCmdDrawIndexed(6 index)
 end render pass
 ```
@@ -364,10 +379,12 @@ camera dùng chung cho tất cả sprite**, không phải UBO riêng cho từng 
 - `createUniformBuffers()`: buffer `HOST_VISIBLE | HOST_COHERENT`, map sẵn một lần.
 - `createDescriptorSetLayout()`:
   - binding 0: `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER`, stage `VERTEX` (camera).
-  - binding 1: `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`, stage `FRAGMENT` (texture).
-- `createDescriptorPool()`: 2 UBO + 2 combined image sampler, `maxSets = 2`.
-- `createDescriptorSets()`: cấp 2 set, ghi `VkDescriptorBufferInfo` và
-  `VkDescriptorImageInfo` bằng `vkUpdateDescriptorSets`.
+  - binding 1: `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`, `descriptorCount = kMaxTextures = 8`,
+    stage `FRAGMENT` (mảng texture bindless — ban đầu là 1 sampler, nay là runtime array;
+    xem Mở rộng 7).
+- `createDescriptorPool()`: 2 UBO + `2 × 8 = 16` combined image sampler, `maxSets = 2`.
+- `createDescriptorSets()`: cấp 2 set, ghi `VkDescriptorBufferInfo` (binding 0) và mảng
+  `VkDescriptorImageInfo` (binding 1) bằng `vkUpdateDescriptorSets`.
 
 `updateCameraUBO(frameIndex)` chạy **đúng 1 lần mỗi frame** trong `render()`, sau
 `vkWaitForFences` (lúc đó GPU đã dùng xong UBO của slot này):
@@ -378,14 +395,16 @@ projection = perspective(camera_.fovYDegrees = 45°, aspect, 0.1, 100)   // Y fl
 viewProj   = projection * view
 ```
 
-Model của từng sprite là push constant 80 byte (`PushConstants { Mat4 model; Vec4 tint; }`,
-`static_assert(sizeof == 80)` — vẫn dưới mức tối thiểu 128 byte mà Vulkan đảm bảo), được
-truyền bằng `vkCmdPushConstants(..., VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-0, 80, &push)` ngay trước `vkCmdDrawIndexed` của sprite đó:
+Model của từng sprite nằm trong push constant 96 byte (`PushConstants { Mat4 model; Vec4 tint;
+int32_t textureIndex; int32_t padding[3]; }` — `static_assert(sizeof == 96)` — vẫn dưới mức tối
+thiểu 128 byte mà Vulkan đảm bảo), được truyền bằng
+`vkCmdPushConstants(..., VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+0, 96, &push)` ngay trước `vkCmdDrawIndexed` của sprite đó:
 
 ```
-model = T(entity.pos.x, entity.pos.y, 0) * Rz(entity.rot) * S(entity.scale)
-tint  = trắng cho player/object, màu trạng thái FSM cho enemy (xem Mở rộng 6)
+model        = T(entity.pos.x, entity.pos.y, 0) * Rz(entity.rot) * S(entity.scale)
+tint         = trắng cho player/object, màu trạng thái FSM cho enemy (xem Mở rộng 6)
+textureIndex = slot bindless của texture (0..3, xem Mở rộng 7)
 ```
 
 Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM): `perspectiveMatrix`,
@@ -394,10 +413,13 @@ Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM): `pe
 
 ## Mở rộng 3 — Texture + sampler
 
-Ảnh `textures/sprite.png` (512×512 RGBA, có alpha) được tạo bởi `tools/generate_sprite.py`.
-Nếu cần tạo lại: `python tools\generate_sprite.py` (cần Pillow + numpy).
+Bước này bắt đầu với một ảnh `textures/sprite.png` (512×512 RGBA, có alpha) do
+`tools/generate_sprite.py` tạo. Sang **Mở rộng 7**, pipeline nạp texture được tổng quát thành
+`createTextures()` → `loadTexture(file)` cho 4 texture (mỗi texture một `VkImage` +
+`VkDeviceMemory` + `VkImageView`, dùng chung một `VkSampler`); `sprite.png` vẫn còn trong
+`textures/` nhưng không còn được load.
 
-`createTextureImage()`:
+`loadTexture()` (tiền thân là `createTextureImage()` + `createTextureImageView()`):
 
 1. `stbi_load(..., STBI_rgb_alpha)` đọc file thành RGBA8.
 2. Staging buffer chứa pixel → `createImage()` với format `VK_FORMAT_R8G8B8A8_SRGB`,
@@ -405,24 +427,30 @@ Nếu cần tạo lại: `python tools\generate_sprite.py` (cần Pillow + numpy
 3. `transitionImageLayout(UNDEFINED → TRANSFER_DST_OPTIMAL)`.
 4. `copyBufferToImage()` (`vkCmdCopyBufferToImage`).
 5. `transitionImageLayout(TRANSFER_DST_OPTIMAL → SHADER_READ_ONLY_OPTIMAL)`.
-6. Hủy staging buffer + pixel data (`stbi_image_free`).
+6. Tạo `VkImageView` 2D, rồi hủy staging buffer + pixel data (`stbi_image_free`).
 
-`createTextureImageView()` tạo `VkImageView` 2D; `createTextureSampler()` tạo sampler
-linear filtering, clamp-to-edge, không mipmap (`minLod = maxLod = 0`).
+`createTextureSampler()` tạo sampler linear filtering, clamp-to-edge, không mipmap
+(`minLod = maxLod = 0`) dùng chung cho mọi slot texture.
 
-Sampler + image view + UBO được ghi vào descriptor set ở binding 0/1. Fragment shader lấy
-`vec4 texel = texture(texSampler, fragTexCoord)`, nhân với màu vertex rồi nhân với tint
-trạng thái (`pc.tint`) cho ra sprite có nền trong suốt và đổi màu theo FSM.
+Các texture + UBO được ghi vào descriptor set ở binding 0/1 (binding 1 là mảng
+`VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` 8 slot, chỉ 4 slot đầu được ghi). Fragment shader
+lấy `vec4 texel = texture(textures[nonuniformEXT(pc.textureIndex)], fragTexCoord)`, nhân với
+màu vertex rồi nhân với tint trạng thái (`pc.tint`) cho ra sprite có nền trong suốt, đúng
+texture và đổi màu theo FSM.
 
-Output:
+Output (sau Mở rộng 7):
 
 ```
-Texture loaded: sprite.png (512x512, 4 channels -> R8G8B8A8_SRGB)
-Texture image view created.
-Texture sampler created (linear, clamp-to-edge).
+Texture sampler created (linear, clamp-to-edge, shared by all textures).
+Loading 4 textures for 8 bindless descriptor slots:
+  texture[0] player.png (512x512, 4 channels -> R8G8B8A8_SRGB)
+  texture[1] enemy_idle.png (512x512, 4 channels -> R8G8B8A8_SRGB)
+  texture[2] enemy_chase.png (512x512, 4 channels -> R8G8B8A8_SRGB)
+  texture[3] obstacle.png (512x512, 4 channels -> R8G8B8A8_SRGB)
+Bindless texture array ready: 4/8 slots bound, 4 slots unbound (PARTIALLY_BOUND_BIT).
 Uniform buffers created: 2 x 64 bytes (camera viewProj, 1 update/frame).
-Descriptor pool created (2 sets).
-Descriptor sets written (UBO + combined image sampler).
+Descriptor pool created (2 sets, 16 sampled-image slots).
+Descriptor sets written (UBO + 4/8 bindless texture slots per set, 4 left unbound).
 ```
 
 ## Mở rộng 4 — Input + vòng lặp game có delta time
@@ -479,27 +507,29 @@ chéo lên-trái và dừng ở mép trên, không bị cắt.
 - **`struct Camera`**: `eye = (0, 0, 2.4)`, `target = 0`, `up = (0, 1, 0)`, `fovY = 45°`,
   `near = 0.1`, `far = 100`. `updateCameraUBO()` ghi `projection * view` vào UBO camera
   1 lần/frame; tất cả sprite dùng chung descriptor set của frame đó.
-- **Push constant model + tint**: `recordCommandBuffer()` bind vertex buffer, index buffer,
-  descriptor set **một lần**, rồi lặp qua `entities_`:
+- **Push constant model + tint + textureIndex**: `recordCommandBuffer()` bind vertex buffer,
+  index buffer, descriptor set **một lần**, rồi lặp qua `entities_`:
 
   ```cpp
   for (const Entity& entity : entities_) {
       PushConstants push{};
       push.model = entityModelMatrix(entity);  // T * Rz * S
       push.tint = entityTint(entity);          // trắng hoặc màu trạng thái FSM
+      push.textureIndex = static_cast<int32_t>(entityTextureIndex(entity));  // slot bindless
       vkCmdPushConstants(commandBuffer, pipelineLayout_,
                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                         0, sizeof(push), &push);  // 80 byte
+                         0, sizeof(push), &push);  // 96 byte
       vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
   }
   ```
 
-  Nhờ vậy chỉ tốn 1 descriptor set/frame và 1 UBO camera/frame; model + tint của từng sprite
-  không cần cấp buffer hay ghi descriptor riêng.
+  Nhờ vậy chỉ tốn 1 descriptor set/frame và 1 UBO camera/frame; model + tint + textureIndex
+  của từng sprite không cần cấp buffer hay ghi descriptor riêng.
 - **Chưa có** âm thanh/UI/save-load và chưa có phản ứng va chạm (xem Mở rộng 6).
-- Validation sạch vì push constant range (80 byte, `VERTEX_BIT | FRAGMENT_BIT`) khớp chính
-  xác với `layout(push_constant)` trong cả 2 shader (cùng layout `mat4 model; vec4 tint;`)
-  và `vkCmdPushConstants` được gọi sau khi đã bind pipeline + pipeline layout.
+- Validation sạch vì push constant range (96 byte, `VERTEX_BIT | FRAGMENT_BIT`) khớp chính
+  xác với `layout(push_constant)` trong cả 2 shader (cùng layout `mat4 model; vec4 tint;
+  int textureIndex; int pad0; int pad1; int pad2;`) và `vkCmdPushConstants` được gọi sau khi
+  đã bind pipeline + pipeline layout.
 
 Kiểm chứng: `run.bat --frames 120` → `Game loop: 6 entities (1 player + 4 FSM enemies + 1 object)`,
 0 WARNING/ERROR; ảnh chụp xác nhận đủ 6 sprite, player dịch phải khi giữ `D` và lên-trái khi
@@ -570,18 +600,19 @@ mới thực thi hành vi:
   [FSM] enemy[2]: Chase -> Patrol (dist=1.00513)
   ```
 
-### Quan sát trạng thái bằng tint (push constant 80 byte)
+### Quan sát trạng thái bằng tint (trong push constant 96 byte)
 
-`PushConstants` mở rộng từ 64 lên **80 byte** (`mat4 model` + `vec4 tint`), vẫn < 128 byte;
-`CameraUBO` và `model` giữ nguyên:
+`PushConstants` là **96 byte** (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte
+padding — xem Mở rộng 7), vẫn < 128 byte; `CameraUBO` và `model` giữ nguyên:
 
-| Entity / trạng thái | `tint` (r, g, b, a) | Màu hiển thị |
-|---|---|---|
-| Player, object | (1.00, 1.00, 1.00, 1) | Giữ nguyên màu gốc của texture |
-| Enemy `Idle` | (0.50, 0.50, 0.55, 1) | Xám |
-| Enemy `Patrol` | (0.35, 0.70, 1.00, 1) | Xanh dương |
-| Enemy `Chase` | (1.00, 0.85, 0.20, 1) | Vàng |
-| Enemy `Attack` | (1.00, 0.20, 0.15, 1) | Đỏ + scale nhấp nháy |
+| Entity / trạng thái | Texture (bindless slot) | `tint` (r, g, b, a) | Màu hiển thị |
+|---|---|---|---|
+| Player | `player.png` (0) | (1.00, 1.00, 1.00, 1) | Giữ nguyên màu gốc của texture |
+| Object | `obstacle.png` (3) | (1.00, 1.00, 1.00, 1) | Giữ nguyên màu gốc của texture |
+| Enemy `Idle` | `enemy_idle.png` (1) | (0.50, 0.50, 0.55, 1) | Xám |
+| Enemy `Patrol` | `enemy_idle.png` (1) | (0.35, 0.70, 1.00, 1) | Xanh dương |
+| Enemy `Chase` | `enemy_chase.png` (2) | (1.00, 0.85, 0.20, 1) | Vàng |
+| Enemy `Attack` | `enemy_chase.png` (2) | (1.00, 0.20, 0.15, 1) | Đỏ + scale nhấp nháy |
 
 `sprite.frag` nhận cùng layout push constant với `sprite.vert`:
 
@@ -595,10 +626,11 @@ outColor = vec4(rgb, texel.a * pc.tint.a);
 ```
 
 - Tint được **nhân** vào màu trong fragment shader; enemy được khử màu nền (85%) trước khi
-  nhân để 4 màu trạng thái nổi rõ trên texture xanh-tím, còn player/object (`tint` trắng)
-  giữ nguyên màu gốc.
-- Pipeline layout đổi push constant range thành 80 byte với cả 2 stage
-  (`VERTEX_BIT | FRAGMENT_BIT`); `vkCmdPushConstants` truyền `sizeof(PushConstants) = 80`.
+  nhân và dùng texture nền xám trung tính (`enemy_idle.png` hình vuông bo góc "GUARD",
+  `enemy_chase.png` hình tròn "CHASE") để 4 màu trạng thái nổi rõ, còn player/object
+  (`tint` trắng) giữ nguyên màu gốc của `player.png` / `obstacle.png`.
+- Pipeline layout dùng push constant range 96 byte với cả 2 stage
+  (`VERTEX_BIT | FRAGMENT_BIT`); `vkCmdPushConstants` truyền `sizeof(PushConstants) = 96`.
 
 ### Kiểm chứng
 
@@ -611,6 +643,189 @@ outColor = vec4(rgb, texel.a * pc.tint.a);
   `enemy[3]: ... -> Patrol`, `enemy[2]: Patrol -> Chase` — ảnh chụp khớp màu xám → xanh → vàng
   → đỏ ở từng giai đoạn (Idle/Patrol/Chase/Attack).
 - Resize cửa sổ khi đang chạy FSM: `Swapchain recreated for 884x561`, 0 WARNING/ERROR.
+
+## Mở rộng 7 — Nhiều texture bindless (descriptor indexing)
+
+Thay vì bind cứng 1 `sampler2D` cho cả pipeline, binding 1 của descriptor set trở thành
+**mảng runtime `sampler2D textures[]`** (bindless). Mỗi texture nằm ở một slot cố định; khi vẽ
+từng entity, `textureIndex` trong push constant chọn slot cần sample. Không cần pipeline hay
+descriptor set riêng cho từng texture, và mỗi frame chỉ bind descriptor set **một lần**.
+Camera UBO, model matrix, FSM/tint, AABB, resize và input giữ nguyên hành vi.
+
+### Feature cần bật (Vulkan 1.2 descriptor indexing)
+
+`createLogicalDevice()` query `VkPhysicalDeviceVulkan12Features` qua
+`vkGetPhysicalDeviceFeatures2()` rồi kiểm tra và bật bằng cách chain vào `pNext` của
+`VkDeviceCreateInfo` (`VkPhysicalDeviceFeatures2` → `VkPhysicalDeviceVulkan12Features`,
+`pEnabledFeatures = nullptr`):
+
+| Feature | Vì sao cần |
+|---|---|
+| `descriptorIndexing` | feature gốc của nhóm descriptor indexing |
+| `runtimeDescriptorArray` | cho phép `sampler2D textures[]` không khai báo kích thước trong GLSL |
+| `shaderSampledImageArrayNonUniformIndexing` | cho phép index sampled image khác nhau giữa các draw/lane (`nonuniformEXT`) |
+| `descriptorBindingPartiallyBound` | cho phép slot chưa ghi descriptor (4/8) mà không bị validation báo |
+
+Thiếu bất kỳ feature nào chương trình ném lỗi ngay khi tạo device. Log trên RX 7600:
+
+```
+Descriptor indexing (bindless) support:
+  descriptorIndexing                        = 1
+  runtimeDescriptorArray                    = 1
+  shaderSampledImageArrayNonUniformIndexing = 1
+  descriptorBindingPartiallyBound           = 1
+VkDevice created with VK_KHR_swapchain + descriptor indexing (bindless textures); queues retrieved.
+```
+
+### 4 texture + ánh xạ entity
+
+`tools/generate_textures.py` (Pillow + numpy; chạy `python tools\generate_textures.py` để tạo
+lại) sinh 4 PNG 512×512 RGBA đã commit sẵn trong `textures/`:
+
+| Slot | File | Hình dáng | Dùng cho | Tint |
+|---|---|---|---|---|
+| `kTexturePlayer = 0` | `player.png` | badge "V VULKAN" gradient xanh-tím-hồng | player | trắng — giữ nguyên màu |
+| `kTextureEnemyIdle = 1` | `enemy_idle.png` | vuông bo góc "GUARD", mặt robot xám trung tính | enemy `Idle`, `Patrol` | xám / xanh dương |
+| `kTextureEnemyChase = 2` | `enemy_chase.png` | tròn "CHASE", mặt giận xám trung tính | enemy `Chase`, `Attack` | vàng / đỏ |
+| `kTextureObstacle = 3` | `obstacle.png` | bát giác "OBSTACLE" cam, sọc cảnh báo, chữ X | object xoay | trắng — giữ nguyên màu |
+
+Hai texture enemy cố tình gần như đơn sắc (trắng-xám) để khi nhân với tint trạng thái (xem
+Mở rộng 6) màu Idle/Patrol/Chase/Attack vẫn đúng và dễ phân biệt; hình vuông vs hình tròn giúp
+phân biệt nhóm Idle/Patrol với Chase/Attack ngay cả khi tint thay đổi.
+`entityTextureIndex(entity)` trong `main.cpp` trả slot cố định:
+
+```cpp
+uint32_t entityTextureIndex(const Entity& entity) {
+    switch (entity.kind) {
+        case EntityKind::Player: return kTexturePlayer;
+        case EntityKind::Enemy:
+            return (entity.state == EnemyState::Chase || entity.state == EnemyState::Attack)
+                ? kTextureEnemyChase : kTextureEnemyIdle;
+        case EntityKind::Object: return kTextureObstacle;
+    }
+    return kTextureObstacle;
+}
+```
+
+Khi enemy đổi trạng thái FSM (ví dụ `Patrol -> Chase`), frame sau `textureIndex` đổi từ 1 sang 2
+— không cần ghi lại descriptor hay bind lại gì.
+
+### Descriptor set layout + pool + ghi descriptor
+
+- Binding 1: `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER`, `descriptorCount = kMaxTextures = 8`
+  (kích thước tối đa của `textures[]`), stage `FRAGMENT`.
+- `VkDescriptorSetLayoutBindingFlagsCreateInfo` gắn cờ
+  `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` cho binding 1 (`{0, PARTIALLY_BOUND}`) — nhờ vậy
+  chỉ cần ghi 4 slot đầu (0..3); 4 slot 4..7 để trống, miễn là không draw nào index vào.
+- `createTextures()` gọi `loadTexture(kTextureFiles[t])` cho 4 file; mỗi texture lưu trong
+  `std::vector<Texture> textures_` (`VkImage`, `VkDeviceMemory`, `VkImageView`); sampler
+  linear/clamp-to-edge tạo một lần trong `createTextureSampler()` và dùng chung.
+- `createDescriptorPool()`: mỗi frame-in-flight cấp 1 UBO + 8 combined image sampler →
+  `2 × 8 = 16` sampled-image slot.
+- `createDescriptorSets()` ghi binding 1 bằng **một** `VkWriteDescriptorSet` với
+  `descriptorCount = textures_.size()` (4) và mảng `VkDescriptorImageInfo[4]`, `dstArrayElement = 0`.
+
+```cpp
+std::vector<VkDescriptorImageInfo> imageInfos(textures_.size());
+for (size_t t = 0; t < textures_.size(); ++t) {
+    imageInfos[t].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfos[t].imageView = textures_[t].view;
+    imageInfos[t].sampler = textureSampler_;
+}
+// ...
+writes[1].dstBinding = 1;
+writes[1].dstArrayElement = 0;
+writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+writes[1].descriptorCount = static_cast<uint32_t>(imageInfos.size());  // 4/8 slot
+writes[1].pImageInfo = imageInfos.data();
+```
+
+Log khởi động:
+
+```
+Descriptor set layout created (0: camera UBO, 1: bindless sampler2D[8] runtime array, PARTIALLY_BOUND_BIT).
+Graphics pipeline created (push constants: 96-byte model + tint + textureIndex).
+Descriptor pool created (2 sets, 16 sampled-image slots).
+Descriptor sets written (UBO + 4/8 bindless texture slots per set, 4 left unbound).
+```
+
+### Push constant 96 byte + shader
+
+`PushConstants` mở rộng từ 80 → **96 byte** (bội số 16, vẫn < 128 byte):
+
+| Offset | Kích thước | Trường |
+|---|---|---|
+| 0 | 64 | `Mat4 model` |
+| 64 | 16 | `Vec4 tint` |
+| 80 | 4 | `int32_t textureIndex` |
+| 84 | 12 | `int32_t padding[3]` (căn 16 byte) |
+
+`static_assert` kiểm tra `sizeof == 96`, `alignof == 16`, `offsetof(tint) == 64`,
+`offsetof(textureIndex) == 80`. Cả 2 shader khai báo cùng block:
+
+```glsl
+layout(push_constant) uniform PushConstants {
+    mat4 model;
+    vec4 tint;
+    int textureIndex;
+    int pad0;
+    int pad1;
+    int pad2;
+} pc;
+```
+
+`sprite.frag`:
+
+```glsl
+#version 450
+#extension GL_EXT_nonuniform_qualifier : enable
+// ...
+layout(set = 0, binding = 1) uniform sampler2D textures[];  // runtime array, 8 slot
+// ...
+vec4 texel = texture(textures[nonuniformEXT(pc.textureIndex)], fragTexCoord);
+```
+
+`nonuniformEXT()` đánh dấu index là non-uniform (theo yêu cầu của
+`shaderSampledImageArrayNonUniformIndexing`); glslc sinh `OpCapability RuntimeDescriptorArray`,
+`OpCapability SampledImageArrayNonUniformIndexing` và `GL_EXT_nonuniform_qualifier`. Vertex
+shader chỉ thêm `textureIndex` + padding vào block push constant, không đổi gì khác.
+
+Trong `recordCommandBuffer()`, vẫn bind descriptor set 1 lần/frame rồi mỗi entity:
+
+```cpp
+PushConstants push{};
+push.model = entityModelMatrix(entity);
+push.tint = entityTint(entity);
+push.textureIndex = static_cast<int32_t>(entityTextureIndex(entity));
+vkCmdPushConstants(commandBuffer, pipelineLayout_,
+                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                   0, sizeof(push), &push);  // 96 byte
+vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
+```
+
+### Kiểm chứng
+
+- `build.bat`: build sạch, 0 warning (GCC `-Wall -Wextra`).
+- `run.bat --frames 120`: exit 0, **0** dòng `[Vulkan WARNING/ERROR]`; log in đủ 4 feature
+  descriptor indexing = 1, `texture[0..3]` load đúng 512×512 RGBA, `4/8 slots bound`,
+  `Descriptor sets written (UBO + 4/8 bindless texture slots per set, 4 left unbound)`.
+- Resize cửa sổ (300 frame ẩn, đổi sang 900×600): `Swapchain recreated for 884x561` (2 lần),
+  0 WARNING/ERROR — descriptor set bindless không cần tạo lại khi resize.
+- Test phím + chụp ảnh (3000 frame, cùng kịch bản Mở rộng 6): log FSM/AABB giống bước 3
+  (`Idle -> Patrol` ×4, enemy[2]/enemy[3] `Patrol -> Chase -> Attack -> Chase -> Patrol`,
+  `Hit: player-enemy[2]`, `Hit: player-enemy[3]`); ảnh chụp xác nhận **4 texture khác nhau**:
+  player badge "V VULKAN" nhiều màu, enemy `Idle` = GUARD vuông xám, `Patrol` = GUARD vuông
+  xanh dương, `Chase` = CHASE tròn vàng, `Attack` = CHASE tròn đỏ (scale nhấp nháy), object =
+  bát giác OBSTACLE cam xoay; 0 WARNING/ERROR.
+
+### Ghi chú / giới hạn
+
+- `kMaxTextures = 8` là kích thước mảng descriptor; muốn thêm texture chỉ cần thêm file vào
+  `kTextureFiles`, tăng `kTextureCount` (và slot tương ứng) — không cần sửa shader hay pipeline.
+- Chưa dùng `VK_EXT_descriptor_buffer`, chưa có mipmap/array texture/sampler riêng cho từng
+  texture; tất cả dùng chung 1 sampler và 1 descriptor set/frame như trước.
+- `textures/sprite.png` + `tools/generate_sprite.py` của Mở rộng 3 vẫn giữ trong repo làm lịch
+  sử; runtime hiện chỉ load 4 texture bindless nêu trên.
 
 ---
 

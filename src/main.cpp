@@ -16,8 +16,7 @@
 //   * vertex buffer + index buffer   -> createVertexBuffer(), createIndexBuffer()
 //   * uniform buffer + descriptor set-> createUniformBuffers(), createDescriptorSetLayout(),
 //                                       createDescriptorPool(), createDescriptorSets()
-//   * texture + sampler              -> createTextureImage(), createTextureImageView(),
-//                                       createTextureSampler()
+//   * texture + sampler              -> createTextures(), loadTexture(), createTextureSampler()
 //   * input + game loop with dt      -> mainLoop(), updateGame(dt), render()
 //                                       WASD / arrow keys, Esc to quit
 //   * multiple sprites + camera      -> CameraUBO (viewProj, 1/frame), PushConstants
@@ -25,6 +24,8 @@
 //                                       draw loop in recordCommandBuffer()
 //   * AABB collision + enemy FSM     -> src/game.h + src/game.cpp (pure C++, no Vulkan):
 //                                       Idle/Patrol/Chase/Attack, tint via push constants
+//   * bindless textures              -> descriptor indexing (runtime sampler2D[] array,
+//                                       PARTIALLY_BOUND_BIT), textureIndex in push constants
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -71,6 +72,26 @@ constexpr uint32_t kWidth = 1280;
 constexpr uint32_t kHeight = 720;
 constexpr int kMaxFramesInFlight = 2;
 constexpr float kPi = 3.14159265358979323846f;
+
+// Bindless textures: the descriptor array has kMaxTextures slots (MAX_TEXTURES in
+// the shader), only kTextureCount of them are bound; the rest stay unbound thanks
+// to VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT.
+constexpr uint32_t kMaxTextures = 8;
+
+// Fixed texture slots (order matches kTextureFiles).
+constexpr uint32_t kTexturePlayer = 0;
+constexpr uint32_t kTextureEnemyIdle = 1;   // Idle + Patrol
+constexpr uint32_t kTextureEnemyChase = 2;  // Chase + Attack
+constexpr uint32_t kTextureObstacle = 3;
+constexpr uint32_t kTextureCount = 4;
+static_assert(kTextureCount <= kMaxTextures, "Texture count must fit MAX_TEXTURES slots");
+
+constexpr const char* kTextureFiles[kTextureCount] = {
+    "textures/player.png",
+    "textures/enemy_idle.png",
+    "textures/enemy_chase.png",
+    "textures/obstacle.png",
+};
 
 // Gameplay / camera constants (world units at z = 0).
 constexpr float kPlayerSpeed = 1.25f;      // world units per second
@@ -358,15 +379,30 @@ struct alignas(16) CameraUBO {
     Mat4 viewProj;
 };
 
-// Per-sprite push constants (80 bytes): model matrix = T * Rz * S (vertex stage)
-// and the state tint colour (fragment stage). 80 < the guaranteed 128-byte minimum.
+// Per-sprite push constants: model matrix = T * Rz * S (vertex stage), state tint
+// colour and bindless texture index (fragment stage). 64 + 16 + 4 bytes padded to
+// 96 bytes so the block stays a 16-byte multiple and below the guaranteed 128-byte
+// minimum. Offsets match the GLSL `layout(push_constant)` block in both shaders.
 struct alignas(16) PushConstants {
-    Mat4 model;
-    Vec4 tint;
+    Mat4 model;             // offset 0,  64 bytes
+    Vec4 tint;              // offset 64, 16 bytes
+    int32_t textureIndex;   // offset 80,  4 bytes -> index into textures[]
+    int32_t padding[3];     // offset 84, 12 bytes -> total 96 bytes
 };
 
 static_assert(sizeof(CameraUBO) == 64, "CameraUBO must be 64 bytes (mat4)");
-static_assert(sizeof(PushConstants) == 80, "Push constant block must be 64 + 16 = 80 bytes");
+static_assert(sizeof(PushConstants) == 96,
+              "Push constant block must be 64 + 16 + 4 (+12 padding) = 96 bytes");
+static_assert(alignof(PushConstants) == 16, "Push constant block must stay 16-byte aligned");
+static_assert(offsetof(PushConstants, tint) == 64, "tint must be at offset 64");
+static_assert(offsetof(PushConstants, textureIndex) == 80, "textureIndex must be at offset 80");
+
+// One bindless texture slot: GPU image + memory + image view.
+struct Texture {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
 
 // ---------------------------------------------------------------- state colours / entity factories
 
@@ -386,6 +422,23 @@ Vec4 entityTint(const Entity& entity) {
     return entity.kind == EntityKind::Enemy
         ? enemyStateTint(entity.state)
         : Vec4{1.0f, 1.0f, 1.0f, 1.0f};
+}
+
+// Fixed bindless texture slot per entity: the player keeps player.png, the object
+// keeps obstacle.png, and an enemy switches between enemy_idle.png and
+// enemy_chase.png depending on its FSM state.
+uint32_t entityTextureIndex(const Entity& entity) {
+    switch (entity.kind) {
+        case EntityKind::Player:
+            return kTexturePlayer;
+        case EntityKind::Enemy:
+            return (entity.state == EnemyState::Chase || entity.state == EnemyState::Attack)
+                ? kTextureEnemyChase
+                : kTextureEnemyIdle;
+        case EntityKind::Object:
+            return kTextureObstacle;
+    }
+    return kTextureObstacle;
 }
 
 Entity makePlayerEntity() {
@@ -502,9 +555,8 @@ private:
         createGraphicsPipeline();
         createFramebuffers();
         createCommandPool();
-        createTextureImage();
-        createTextureImageView();
         createTextureSampler();
+        createTextures();
         createVertexBuffer();
         createIndexBuffer();
         createUniformBuffers();
@@ -778,16 +830,55 @@ private:
             queueCreateInfos.push_back(queueCreateInfo);
         }
 
-        VkPhysicalDeviceFeatures deviceFeatures{};
+        // Bindless textures need descriptor indexing: a runtime-sized sampler2D[]
+        // array, non-uniform indexing of sampled images and partially bound
+        // descriptor arrays (unused slots stay unbound).
+        VkPhysicalDeviceVulkan12Features supported12{};
+        supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 supported2{};
+        supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        supported2.pNext = &supported12;
+        vkGetPhysicalDeviceFeatures2(physicalDevice_, &supported2);
+
+        std::cout << "\nDescriptor indexing (bindless) support:\n"
+                  << "  descriptorIndexing                        = "
+                  << supported12.descriptorIndexing << "\n"
+                  << "  runtimeDescriptorArray                    = "
+                  << supported12.runtimeDescriptorArray << "\n"
+                  << "  shaderSampledImageArrayNonUniformIndexing = "
+                  << supported12.shaderSampledImageArrayNonUniformIndexing << "\n"
+                  << "  descriptorBindingPartiallyBound           = "
+                  << supported12.descriptorBindingPartiallyBound << "\n";
+
+        if (!supported12.descriptorIndexing ||
+            !supported12.runtimeDescriptorArray ||
+            !supported12.shaderSampledImageArrayNonUniformIndexing ||
+            !supported12.descriptorBindingPartiallyBound) {
+            throw std::runtime_error(
+                "Device does not support the descriptor indexing features required "
+                "for bindless textures");
+        }
+
+        VkPhysicalDeviceVulkan12Features enabled12{};
+        enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        enabled12.descriptorIndexing = VK_TRUE;
+        enabled12.runtimeDescriptorArray = VK_TRUE;
+        enabled12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        enabled12.descriptorBindingPartiallyBound = VK_TRUE;
+
+        VkPhysicalDeviceFeatures2 enabledFeatures{};
+        enabledFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        enabledFeatures.pNext = &enabled12;
 
         const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        createInfo.pNext = &enabledFeatures;
         createInfo.queueCreateInfoCount =
             static_cast<uint32_t>(queueCreateInfos.size());
         createInfo.pQueueCreateInfos = queueCreateInfos.data();
-        createInfo.pEnabledFeatures = &deviceFeatures;
+        createInfo.pEnabledFeatures = nullptr;  // features are passed via enabledFeatures
         createInfo.enabledExtensionCount = 1;
         createInfo.ppEnabledExtensionNames = deviceExtensions;
 
@@ -797,7 +888,8 @@ private:
         vkGetDeviceQueue(device_, *queueFamilies_.graphics, 0, &graphicsQueue_);
         vkGetDeviceQueue(device_, *queueFamilies_.present, 0, &presentQueue_);
 
-        std::cout << "VkDevice created with VK_KHR_swapchain; queues retrieved.\n";
+        std::cout << "VkDevice created with VK_KHR_swapchain + descriptor indexing "
+                     "(bindless textures); queues retrieved.\n";
     }
 
     // Step 6: swapchain with B8G8R8A8_SRGB and FIFO.
@@ -1033,7 +1125,10 @@ private:
         std::cout << "Render pass created (clear -> present).\n";
     }
 
-    // Descriptor set layout: binding 0 = UBO (vertex shader), binding 1 = combined image sampler (fragment shader).
+    // Descriptor set layout: binding 0 = camera UBO (vertex shader), binding 1 =
+    // bindless combined image sampler array with kMaxTextures slots (fragment
+    // shader, runtime-sized sampler2D[]). PARTIALLY_BOUND_BIT lets the slots that
+    // hold no texture stay unbound as long as no draw indexes them.
     void createDescriptorSetLayout() {
         VkDescriptorSetLayoutBinding uboBinding{};
         uboBinding.binding = 0;
@@ -1041,23 +1136,35 @@ private:
         uboBinding.descriptorCount = 1;
         uboBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 
-        VkDescriptorSetLayoutBinding samplerBinding{};
-        samplerBinding.binding = 1;
-        samplerBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        samplerBinding.descriptorCount = 1;
-        samplerBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutBinding textureBinding{};
+        textureBinding.binding = 1;
+        textureBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        textureBinding.descriptorCount = kMaxTextures;  // maximum size of textures[]
+        textureBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
-        const VkDescriptorSetLayoutBinding bindings[] = {uboBinding, samplerBinding};
+        const VkDescriptorSetLayoutBinding bindings[] = {uboBinding, textureBinding};
+        const VkDescriptorBindingFlags bindingFlags[] = {
+            0,
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        };
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{};
+        bindingFlagsInfo.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        bindingFlagsInfo.bindingCount = 2;
+        bindingFlagsInfo.pBindingFlags = bindingFlags;
 
         VkDescriptorSetLayoutCreateInfo layoutInfo{};
         layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        layoutInfo.pNext = &bindingFlagsInfo;
         layoutInfo.bindingCount = 2;
         layoutInfo.pBindings = bindings;
 
         check(vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr,
                                           &descriptorSetLayout_),
               "vkCreateDescriptorSetLayout");
-        std::cout << "Descriptor set layout created (0: UBO, 1: sampler2D).\n";
+        std::cout << "Descriptor set layout created (0: camera UBO, 1: bindless "
+                     "sampler2D["
+                  << kMaxTextures << "] runtime array, PARTIALLY_BOUND_BIT).\n";
     }
 
     static VkVertexInputBindingDescription vertexBindingDescription() {
@@ -1173,7 +1280,7 @@ private:
         dynamicState.dynamicStateCount = 2;
         dynamicState.pDynamicStates = dynamicStates;
 
-        // 80-byte push constants per sprite: model matrix (vertex) + tint (fragment).
+        // 96-byte push constants per sprite: model (vertex) + tint + textureIndex (fragment).
         const VkPushConstantRange pushConstantRange{
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
             0,
@@ -1213,7 +1320,7 @@ private:
         vkDestroyShaderModule(device_, fragModule, nullptr);
         vkDestroyShaderModule(device_, vertModule, nullptr);
 
-        std::cout << "Graphics pipeline created (push constants: 80-byte model + tint).\n";
+        std::cout << "Graphics pipeline created (push constants: 96-byte model + tint + textureIndex).\n";
     }
 
     VkShaderModule createShaderModule(const std::vector<char>& code) const {
@@ -1503,8 +1610,11 @@ private:
         endSingleTimeCommands(commandBuffer);
     }
 
-    void createTextureImage() {
-        const std::filesystem::path path = findAsset("textures/sprite.png");
+    // Loads one PNG into a device-local RGBA8 image + view and appends it to
+    // textures_. Its position in the vector is the bindless index used by draws.
+    void loadTexture(const char* relativePath) {
+        const uint32_t slot = static_cast<uint32_t>(textures_.size());
+        const std::filesystem::path path = findAsset(relativePath);
 
         int texWidth = 0;
         int texHeight = 0;
@@ -1517,8 +1627,10 @@ private:
                                      (reason != nullptr ? reason : "unknown error"));
         }
 
+        const uint32_t width = static_cast<uint32_t>(texWidth);
+        const uint32_t height = static_cast<uint32_t>(texHeight);
         const VkDeviceSize imageSize =
-            static_cast<VkDeviceSize>(texWidth) * static_cast<VkDeviceSize>(texHeight) * 4;
+            static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4;
 
         VkBuffer stagingBuffer = VK_NULL_HANDLE;
         VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
@@ -1534,32 +1646,26 @@ private:
         vkUnmapMemory(device_, stagingMemory);
         stbi_image_free(pixels);
 
-        createImage(static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight),
-                    VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_TILING_OPTIMAL,
+        Texture texture;
+        createImage(width, height, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_TILING_OPTIMAL,
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, textureImage_,
-                    textureImageMemory_);
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, texture.image,
+                    texture.memory);
+        textures_.push_back(texture);  // tracked now, so cleanup() frees it on error
+        Texture& stored = textures_.back();
 
-        transitionImageLayout(textureImage_, VK_IMAGE_LAYOUT_UNDEFINED,
+        transitionImageLayout(stored.image, VK_IMAGE_LAYOUT_UNDEFINED,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        copyBufferToImage(stagingBuffer, textureImage_,
-                          static_cast<uint32_t>(texWidth),
-                          static_cast<uint32_t>(texHeight));
-        transitionImageLayout(textureImage_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        copyBufferToImage(stagingBuffer, stored.image, width, height);
+        transitionImageLayout(stored.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
         vkDestroyBuffer(device_, stagingBuffer, nullptr);
         vkFreeMemory(device_, stagingMemory, nullptr);
 
-        std::cout << "Texture loaded: " << path.filename().string() << " ("
-                  << texWidth << "x" << texHeight << ", " << texChannels
-                  << " channels -> R8G8B8A8_SRGB)\n";
-    }
-
-    void createTextureImageView() {
         VkImageViewCreateInfo viewInfo{};
         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        viewInfo.image = textureImage_;
+        viewInfo.image = stored.image;
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         viewInfo.format = VK_FORMAT_R8G8B8A8_SRGB;
         viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1568,9 +1674,25 @@ private:
         viewInfo.subresourceRange.baseArrayLayer = 0;
         viewInfo.subresourceRange.layerCount = 1;
 
-        check(vkCreateImageView(device_, &viewInfo, nullptr, &textureImageView_),
+        check(vkCreateImageView(device_, &viewInfo, nullptr, &stored.view),
               "vkCreateImageView");
-        std::cout << "Texture image view created.\n";
+
+        std::cout << "  texture[" << slot << "] " << path.filename().string() << " ("
+                  << texWidth << "x" << texHeight << ", " << texChannels
+                  << " channels -> R8G8B8A8_SRGB)\n";
+    }
+
+    void createTextures() {
+        std::cout << "Loading " << kTextureCount << " textures for " << kMaxTextures
+                  << " bindless descriptor slots:\n";
+        textures_.reserve(kTextureCount);
+        for (const char* file : kTextureFiles) {
+            loadTexture(file);
+        }
+        std::cout << "Bindless texture array ready: " << textures_.size() << "/"
+                  << kMaxTextures << " slots bound, "
+                  << (kMaxTextures - textures_.size())
+                  << " slots unbound (PARTIALLY_BOUND_BIT).\n";
     }
 
     void createTextureSampler() {
@@ -1594,7 +1716,7 @@ private:
 
         check(vkCreateSampler(device_, &samplerInfo, nullptr, &textureSampler_),
               "vkCreateSampler");
-        std::cout << "Texture sampler created (linear, clamp-to-edge).\n";
+        std::cout << "Texture sampler created (linear, clamp-to-edge, shared by all textures).\n";
     }
 
     // ---------------------------------------------------------------- uniform buffers + descriptor sets
@@ -1620,9 +1742,12 @@ private:
     }
 
     void createDescriptorPool() {
+        // Every frame-in-flight set owns all kMaxTextures sampled-image slots.
+        const uint32_t sampledSlots =
+            static_cast<uint32_t>(kMaxFramesInFlight) * kMaxTextures;
         const VkDescriptorPoolSize poolSizes[] = {
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFramesInFlight},
-            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampledSlots},
         };
 
         VkDescriptorPoolCreateInfo poolInfo{};
@@ -1633,7 +1758,8 @@ private:
 
         check(vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_),
               "vkCreateDescriptorPool");
-        std::cout << "Descriptor pool created (" << kMaxFramesInFlight << " sets).\n";
+        std::cout << "Descriptor pool created (" << kMaxFramesInFlight << " sets, "
+                  << sampledSlots << " sampled-image slots).\n";
     }
 
     void createDescriptorSets() {
@@ -1650,16 +1776,21 @@ private:
         check(vkAllocateDescriptorSets(device_, &allocInfo, descriptorSets_.data()),
               "vkAllocateDescriptorSets");
 
+        // Bindless array elements: slot t = textures_[t] with the shared sampler.
+        // Elements kTextureCount..kMaxTextures-1 are left unbound on purpose
+        // (PARTIALLY_BOUND_BIT); no draw ever indexes them.
+        std::vector<VkDescriptorImageInfo> imageInfos(textures_.size());
+        for (size_t t = 0; t < textures_.size(); ++t) {
+            imageInfos[t].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            imageInfos[t].imageView = textures_[t].view;
+            imageInfos[t].sampler = textureSampler_;
+        }
+
         for (int i = 0; i < kMaxFramesInFlight; ++i) {
             VkDescriptorBufferInfo bufferInfo{};
             bufferInfo.buffer = uniformBuffers_[i];
             bufferInfo.offset = 0;
             bufferInfo.range = sizeof(CameraUBO);
-
-            VkDescriptorImageInfo imageInfo{};
-            imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            imageInfo.imageView = textureImageView_;
-            imageInfo.sampler = textureSampler_;
 
             VkWriteDescriptorSet writes[2]{};
 
@@ -1674,14 +1805,16 @@ private:
             writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[1].dstSet = descriptorSets_[i];
             writes[1].dstBinding = 1;
-            writes[1].dstArrayElement = 0;
+            writes[1].dstArrayElement = 0;  // start at textures[0]
             writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[1].descriptorCount = 1;
-            writes[1].pImageInfo = &imageInfo;
+            writes[1].descriptorCount = static_cast<uint32_t>(imageInfos.size());
+            writes[1].pImageInfo = imageInfos.data();
 
             vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
         }
-        std::cout << "Descriptor sets written (UBO + combined image sampler).\n";
+        std::cout << "Descriptor sets written (UBO + " << textures_.size() << "/"
+                  << kMaxTextures << " bindless texture slots per set, "
+                  << (kMaxTextures - textures_.size()) << " left unbound).\n";
     }
 
     // Step 9: one command buffer per frame in flight.
@@ -1907,11 +2040,13 @@ private:
                                 pipelineLayout_, 0, 1, &descriptorSets_[frameIndex],
                                 0, nullptr);
 
-        // One draw per entity: push its 80-byte model + tint block, then draw the shared quad.
+        // One draw per entity: push the 96-byte block (model + tint + textureIndex),
+        // then draw the shared quad. The fragment shader samples textures[textureIndex].
         for (const Entity& entity : entities_) {
             PushConstants push{};
             push.model = entityModelMatrix(entity);
             push.tint = entityTint(entity);
+            push.textureIndex = static_cast<int32_t>(entityTextureIndex(entity));
             vkCmdPushConstants(commandBuffer, pipelineLayout_,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(push), &push);
@@ -2043,6 +2178,9 @@ private:
                           << ", idle=" << entity.idleDuration << "s\n";
             }
         }
+        std::cout << "  textures (bindless slots): [0] player.png=player, "
+                     "[1] enemy_idle.png=Idle/Patrol, [2] enemy_chase.png=Chase/Attack, "
+                     "[3] obstacle.png=object\n";
 
         double previousTime = glfwGetTime();
         uint64_t renderedFrames = 0;
@@ -2147,22 +2285,23 @@ private:
             }
             descriptorPool_ = VK_NULL_HANDLE;
 
+            for (Texture& texture : textures_) {
+                if (texture.view != VK_NULL_HANDLE) {
+                    vkDestroyImageView(device_, texture.view, nullptr);
+                }
+                if (texture.image != VK_NULL_HANDLE) {
+                    vkDestroyImage(device_, texture.image, nullptr);
+                }
+                if (texture.memory != VK_NULL_HANDLE) {
+                    vkFreeMemory(device_, texture.memory, nullptr);
+                }
+            }
+            textures_.clear();
+
             if (textureSampler_ != VK_NULL_HANDLE) {
                 vkDestroySampler(device_, textureSampler_, nullptr);
+                textureSampler_ = VK_NULL_HANDLE;
             }
-            if (textureImageView_ != VK_NULL_HANDLE) {
-                vkDestroyImageView(device_, textureImageView_, nullptr);
-            }
-            if (textureImage_ != VK_NULL_HANDLE) {
-                vkDestroyImage(device_, textureImage_, nullptr);
-            }
-            if (textureImageMemory_ != VK_NULL_HANDLE) {
-                vkFreeMemory(device_, textureImageMemory_, nullptr);
-            }
-            textureSampler_ = VK_NULL_HANDLE;
-            textureImageView_ = VK_NULL_HANDLE;
-            textureImage_ = VK_NULL_HANDLE;
-            textureImageMemory_ = VK_NULL_HANDLE;
 
             if (vertexBuffer_ != VK_NULL_HANDLE) {
                 vkDestroyBuffer(device_, vertexBuffer_, nullptr);
@@ -2270,10 +2409,9 @@ private:
     VkDescriptorPool descriptorPool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> descriptorSets_;
 
-    VkImage textureImage_ = VK_NULL_HANDLE;
-    VkDeviceMemory textureImageMemory_ = VK_NULL_HANDLE;
-    VkImageView textureImageView_ = VK_NULL_HANDLE;
-    VkSampler textureSampler_ = VK_NULL_HANDLE;
+    // Bindless texture array: textures_[t] is sampled when textureIndex == t.
+    std::vector<Texture> textures_;
+    VkSampler textureSampler_ = VK_NULL_HANDLE;  // shared by every bindless slot
 
     std::vector<VkSemaphore> imageAvailableSemaphores_;
     std::vector<VkSemaphore> renderFinishedSemaphores_;
