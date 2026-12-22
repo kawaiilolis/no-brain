@@ -1,8 +1,9 @@
 # Vulkan Sprite — Windows 11 + AMD RX 7600
 
 Project C++20/CMake vẽ một sprite có texture bằng Vulkan: bắt đầu từ 10 bước dựng tam giác,
-sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer + descriptor set (MVP)** và
-**texture + sampler**.
+sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer + descriptor set (MVP)**,
+**texture + sampler** và **input + vòng lặp game có delta time** (điều khiển sprite bằng
+WASD / phím mũi tên).
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -16,8 +17,9 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 60 frame + resize cửa sổ, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ + test phím, không có thông báo validation nào |
 | Nội dung | Quad có texture (`textures/sprite.png`, 512×512 RGBA), MVP động, alpha blend |
+| Điều khiển | `WASD` / phím mũi tên di chuyển, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ## Cấu trúc
 
@@ -36,7 +38,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 3 phần mở rộng
+    ├── main.cpp            # toàn bộ 10 bước + 4 phần mở rộng
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
 ```
 
@@ -47,6 +49,19 @@ build.bat
 run.bat                 :: chạy tới khi đóng cửa sổ
 run.bat --frames 60     :: chạy 60 frame rồi tự thoát (smoke test)
 ```
+
+### Điều khiển
+
+| Phím | Tác dụng |
+|---|---|
+| `W` / `↑` | Di chuyển lên |
+| `S` / `↓` | Di chuyển xuống |
+| `A` / `←` | Di chuyển sang trái |
+| `D` / `→` | Di chuyển sang phải |
+| `Esc` | Thoát chương trình |
+
+Giữ `W` + `D` (hoặc hai phím bất kỳ vuông góc) sẽ đi chéo, tốc độ được chuẩn hóa để không
+nhanh hơn đi thẳng. Sprite luôn nằm trọn trong khung màn hình (bị chặn ở mép, không trôi ra ngoài).
 
 Hoặc bằng PowerShell:
 
@@ -256,16 +271,18 @@ vkCmdDrawIndexed(6 index)
 end render pass
 ```
 
-`drawFrame()` mỗi frame:
+`render()` mỗi frame:
 
 1. `vkWaitForFences` chờ frame slot trước xong.
-2. Cập nhật UBO của frame bằng ma trận MVP mới.
+2. Cập nhật UBO của frame bằng ma trận MVP mới (theo `playerPos_` hiện tại).
 3. `vkAcquireNextImageKHR` lấy swapchain image.
 4. Reset fence + command buffer, record lại.
 5. `vkQueueSubmit` với wait `imageAvailable`, signal `renderFinished`.
 6. `vkQueuePresentKHR`.
 
-`mainLoop()` chạy `glfwPollEvents` + `drawFrame`; `--frames N` để tự thoát sau N frame.
+`mainLoop()` mỗi vòng: `glfwPollEvents` → tính `dt = glfwGetTime() - previousTime` →
+`updateGame(dt)` → `render()`. `--frames N` để tự thoát sau N frame.
+Chi tiết xem **Mở rộng 4**.
 
 ## Bước 10 — Đồng bộ + validation
 
@@ -278,7 +295,7 @@ end render pass
 - `vkDeviceWaitIdle` trước khi recreate/cleanup.
 
 Validation layer bật ở debug build (`VK_LAYER_KHRONOS_validation` + `VK_EXT_debug_utils`).
-Lần chạy thử 60 frame và test resize đều không có message WARNING/ERROR nào.
+Lần chạy thử 120 frame, test resize và test phím đều không có message WARNING/ERROR nào.
 
 ---
 
@@ -327,14 +344,15 @@ GPU đang đọc buffer frame cũ mà CPU vẫn ghi được buffer frame mới.
 dùng xong UBO của slot này):
 
 ```
-model      = T(sin/cos) * Ry(sin) * Rx(sin) * Rz(sin) * S(0.9)
+model      = T(playerPos_.x, playerPos_.y, 0) * S(0.9)
 view       = lookAt(eye = (0,0,2.4), center = 0, up = (0,1,0))
 projection = perspective(45°, aspect, 0.1, 100)   // Y flip cho Vulkan
 mvp        = projection * view * model
 ```
 
-Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM): `perspectiveMatrix`,
-`lookAtMatrix`, `rotationX/Y/ZMatrix`, `translationMatrix`, `scaleMatrix`, `multiply`.
+Vị trí `playerPos_` do người chơi điều khiển trong `updateGame(dt)`; sprite không còn tự
+trôi/xoay theo thời gian. Ma trận được tự cài đặt trong `src/main.cpp` (không cần GLM):
+`perspectiveMatrix`, `lookAtMatrix`, `translationMatrix`, `scaleMatrix`, `multiply`.
 `aspect` lấy từ `swapchainExtent_` mỗi frame nên resize không làm méo hình.
 
 ## Mở rộng 3 — Texture + sampler
@@ -368,6 +386,43 @@ Uniform buffers created: 2 x 64 bytes (MVP).
 Descriptor pool created (2 sets).
 Descriptor sets written (UBO + combined image sampler).
 ```
+
+## Mở rộng 4 — Input + vòng lặp game có delta time
+
+Vòng lặp chính tách rõ **cập nhật logic** và **vẽ**:
+
+```cpp
+double previousTime = glfwGetTime();
+while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
+    glfwPollEvents();
+
+    const double now = glfwGetTime();
+    const float dt = std::clamp(static_cast<float>(now - previousTime),
+                                0.0f, kMaxDeltaTime);   // kMaxDeltaTime = 0.1f
+    previousTime = now;
+
+    updateGame(dt);   // đọc phím, di chuyển, giới hạn trong màn hình
+    render();         // cập nhật UBO + acquire/submit/present
+}
+```
+
+- `updateGame(dt)`:
+  - Đọc phím bằng `glfwGetKey()`: `W`/`↑`, `S`/`↓`, `A`/`←`, `D`/`→`; `Esc` đóng cửa sổ.
+  - Chuẩn hóa vector hướng để đi chéo không nhanh hơn đi thẳng.
+  - `playerPos_ += dir * kPlayerSpeed * dt` với `kPlayerSpeed = 1.25` đơn vị world/giây —
+    quãng đường chỉ phụ thuộc thời gian giữ phím, không phụ thuộc FPS.
+  - `dt` bị chặn tối đa `0.1 s` để sau khi kéo cửa sổ / treo máy sprite không nhảy vọt.
+  - `clampPlayerToScreen()` giữ **toàn bộ** sprite trong vùng nhìn thấy: nửa chiều cao
+    `kCameraDistance * tan(fovY/2)`, nửa chiều rộng nhân thêm `aspect`; trừ đi nửa kích thước
+    sprite (`0.5 * kPlayerScale`) rồi `std::clamp`.
+- `render()`: chỉ vẽ trạng thái hiện tại, không đọc phím và không thay đổi gameplay.
+  Bên trong vẫn như cũ: chờ fence → ghi UBO → acquire → record → submit → present.
+- `updateUniformBuffer(frameIndex)` chỉ dùng `playerPos_`, nên khi không bấm phím sprite
+  đứng yên; resize cửa sổ vẫn giữ đúng tỉ lệ nhờ `aspect` lấy từ swapchain.
+
+Kiểm chứng: giữ `D` 0.65 s sprite dịch phải ~295 px (đúng `1.25 × 0.65` đơn vị world quy đổi
+theo 720 px / chiều cao thế giới nhìn thấy); giữ `D` lâu dừng ở mép phải; giữ `W` + `←` đi
+chéo lên-trái và dừng ở mép trên, không bị cắt.
 
 ---
 

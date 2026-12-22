@@ -9,8 +9,8 @@
 //   6. swapchain                     -> createSwapchain()
 //   7. render pass + framebuffers    -> createRenderPass(), createFramebuffers()
 //   8. shaders + pipeline            -> createGraphicsPipeline()
-//   9. command buffers + draw loop   -> recordCommandBuffer(), drawFrame()
-//  10. synchronization              -> createSyncObjects(), drawFrame()
+//   9. command buffers + draw loop   -> recordCommandBuffer(), render()
+//  10. synchronization              -> createSyncObjects(), render()
 //
 // Extensions:
 //   * vertex buffer + index buffer   -> createVertexBuffer(), createIndexBuffer()
@@ -18,6 +18,8 @@
 //                                       createDescriptorPool(), createDescriptorSets()
 //   * texture + sampler              -> createTextureImage(), createTextureImageView(),
 //                                       createTextureSampler()
+//   * input + game loop with dt      -> mainLoop(), updateGame(dt), render()
+//                                       WASD / arrow keys, Esc to quit
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -50,6 +52,13 @@ constexpr uint32_t kWidth = 1280;
 constexpr uint32_t kHeight = 720;
 constexpr int kMaxFramesInFlight = 2;
 constexpr float kPi = 3.14159265358979323846f;
+
+// Gameplay / camera constants (world units at z = 0).
+constexpr float kPlayerSpeed = 1.25f;      // world units per second
+constexpr float kPlayerScale = 0.9f;       // quad is [-0.5, 0.5] -> half size 0.45
+constexpr float kCameraDistance = 2.4f;
+constexpr float kFovYDegrees = 45.0f;
+constexpr float kMaxDeltaTime = 0.1f;      // clamp after stalls / dragging the window
 
 const std::vector<const char*> kValidationLayers = {
     "VK_LAYER_KHRONOS_validation",
@@ -187,6 +196,11 @@ struct Mat4 {
     float m[4][4];
 };
 
+struct Vec2 {
+    float x;
+    float y;
+};
+
 struct Vec3 {
     float x;
     float y;
@@ -229,39 +243,6 @@ Mat4 scaleMatrix(float s) {
     r.m[0][0] = s;
     r.m[1][1] = s;
     r.m[2][2] = s;
-    return r;
-}
-
-Mat4 rotationXMatrix(float angle) {
-    const float c = std::cos(angle);
-    const float s = std::sin(angle);
-    Mat4 r = identityMatrix();
-    r.m[1][1] = c;
-    r.m[1][2] = s;
-    r.m[2][1] = -s;
-    r.m[2][2] = c;
-    return r;
-}
-
-Mat4 rotationYMatrix(float angle) {
-    const float c = std::cos(angle);
-    const float s = std::sin(angle);
-    Mat4 r = identityMatrix();
-    r.m[0][0] = c;
-    r.m[0][2] = -s;
-    r.m[2][0] = s;
-    r.m[2][2] = c;
-    return r;
-}
-
-Mat4 rotationZMatrix(float angle) {
-    const float c = std::cos(angle);
-    const float s = std::sin(angle);
-    Mat4 r = identityMatrix();
-    r.m[0][0] = c;
-    r.m[0][1] = s;
-    r.m[1][0] = -s;
-    r.m[1][1] = c;
     return r;
 }
 
@@ -1631,29 +1612,84 @@ private:
         }
     }
 
-    // ---------------------------------------------------------------- per-frame update
+    // ---------------------------------------------------------------- game logic
+
+    // Called once per frame with the elapsed time in seconds.
+    // Movement is speed * dt, so it is independent of the frame rate.
+    void updateGame(float dt) {
+        if (glfwGetKey(window_, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+            glfwSetWindowShouldClose(window_, GLFW_TRUE);
+        }
+
+        float dirX = 0.0f;
+        float dirY = 0.0f;
+
+        if (glfwGetKey(window_, GLFW_KEY_A) == GLFW_PRESS ||
+            glfwGetKey(window_, GLFW_KEY_LEFT) == GLFW_PRESS) {
+            dirX -= 1.0f;
+        }
+        if (glfwGetKey(window_, GLFW_KEY_D) == GLFW_PRESS ||
+            glfwGetKey(window_, GLFW_KEY_RIGHT) == GLFW_PRESS) {
+            dirX += 1.0f;
+        }
+        if (glfwGetKey(window_, GLFW_KEY_W) == GLFW_PRESS ||
+            glfwGetKey(window_, GLFW_KEY_UP) == GLFW_PRESS) {
+            dirY += 1.0f;
+        }
+        if (glfwGetKey(window_, GLFW_KEY_S) == GLFW_PRESS ||
+            glfwGetKey(window_, GLFW_KEY_DOWN) == GLFW_PRESS) {
+            dirY -= 1.0f;
+        }
+
+        // Normalize so diagonal movement is not faster than straight movement.
+        const float length = std::sqrt(dirX * dirX + dirY * dirY);
+        if (length > 0.0f) {
+            dirX /= length;
+            dirY /= length;
+            playerPos_.x += dirX * kPlayerSpeed * dt;
+            playerPos_.y += dirY * kPlayerSpeed * dt;
+        }
+
+        clampPlayerToScreen();
+    }
+
+    // Keep the whole sprite (not just its center) inside the visible world area.
+    void clampPlayerToScreen() {
+        const float aspect = swapchainExtent_.height > 0
+            ? static_cast<float>(swapchainExtent_.width) /
+                  static_cast<float>(swapchainExtent_.height)
+            : 1.0f;
+
+        const float halfHeight =
+            kCameraDistance * std::tan(kFovYDegrees * kPi / 360.0f);
+        const float halfWidth = halfHeight * aspect;
+        const float halfSprite = 0.5f * kPlayerScale;
+
+        const float maxX = std::max(0.0f, halfWidth - halfSprite);
+        const float maxY = std::max(0.0f, halfHeight - halfSprite);
+
+        playerPos_.x = std::clamp(playerPos_.x, -maxX, maxX);
+        playerPos_.y = std::clamp(playerPos_.y, -maxY, maxY);
+    }
+
+    // ---------------------------------------------------------------- per-frame UBO update
 
     void updateUniformBuffer(uint32_t frameIndex) {
-        const float t = static_cast<float>(glfwGetTime() - startTime_);
-        const float aspect = static_cast<float>(swapchainExtent_.width) /
-                             static_cast<float>(swapchainExtent_.height);
+        const float aspect = swapchainExtent_.height > 0
+            ? static_cast<float>(swapchainExtent_.width) /
+                  static_cast<float>(swapchainExtent_.height)
+            : 1.0f;
 
-        // Move the sprite around, sway it around Y, tilt around X, wobble around Z.
+        // The model matrix only depends on the player position controlled by input.
         const Mat4 model = multiply(
-            multiply(
-                multiply(
-                    multiply(
-                        translationMatrix(std::sin(t * 0.8f) * 0.40f,
-                                          std::cos(t * 0.9f) * 0.15f, 0.0f),
-                        rotationYMatrix(std::sin(t * 0.7f) * 0.85f)),
-                    rotationXMatrix(std::sin(t * 0.5f) * 0.30f)),
-                rotationZMatrix(std::sin(t * 0.6f) * 0.30f)),
-            scaleMatrix(0.9f));
+            translationMatrix(playerPos_.x, playerPos_.y, 0.0f),
+            scaleMatrix(kPlayerScale));
 
-        const Mat4 view = lookAtMatrix({0.0f, 0.0f, 2.4f},
+        const Mat4 view = lookAtMatrix({0.0f, 0.0f, kCameraDistance},
                                        {0.0f, 0.0f, 0.0f},
                                        {0.0f, 1.0f, 0.0f});
-        const Mat4 projection = perspectiveMatrix(45.0f * kPi / 180.0f, aspect, 0.1f, 100.0f);
+        const Mat4 projection =
+            perspectiveMatrix(kFovYDegrees * kPi / 180.0f, aspect, 0.1f, 100.0f);
 
         UniformBufferObject ubo{};
         ubo.mvp = multiply(multiply(projection, view), model);
@@ -1717,7 +1753,8 @@ private:
     }
 
     // Step 9 + 10: acquire -> submit -> present with fences/semaphores.
-    void drawFrame() {
+    // Draws the current game state; it does not advance gameplay or read input.
+    void render() {
         check(vkWaitForFences(device_, 1, &inFlightFences_[currentFrame_], VK_TRUE,
                               UINT64_MAX),
               "vkWaitForFences");
@@ -1822,11 +1859,19 @@ private:
     }
 
     void mainLoop() {
-        startTime_ = glfwGetTime();
+        double previousTime = glfwGetTime();
         uint64_t renderedFrames = 0;
+
         while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
             glfwPollEvents();
-            drawFrame();
+
+            const double now = glfwGetTime();
+            const float dt = std::clamp(
+                static_cast<float>(now - previousTime), 0.0f, kMaxDeltaTime);
+            previousTime = now;
+
+            updateGame(dt);
+            render();
             ++renderedFrames;
 
             if (maxFrames_ > 0 &&
@@ -2051,7 +2096,7 @@ private:
     uint32_t currentFrame_ = 0;
     bool framebufferResized_ = false;
 
-    double startTime_ = 0.0;
+    Vec2 playerPos_{0.0f, 0.0f};
     int maxFrames_ = 0;
 };
 
