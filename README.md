@@ -3,10 +3,11 @@
 Project C++20/CMake vẽ nhiều sprite có texture bằng Vulkan: bắt đầu từ 10 bước dựng tam giác,
 sau đó mở rộng thêm **vertex + index buffer**, **uniform buffer camera + descriptor set**,
 **texture + sampler**, **input + vòng lặp game có delta time**, **nhiều sprite + camera +
-push constant**, **va chạm AABB + AI kẻ địch bằng FSM** và **nhiều texture bindless
-(descriptor indexing)** — 1 player điều khiển bằng WASD / mũi tên + 4 enemy có trạng thái
-Idle/Patrol/Chase/Attack + 1 object xoay, mỗi loại dùng texture riêng trong một mảng
-`sampler2D[]`.
+push constant**, **va chạm AABB + AI kẻ địch bằng FSM**, **nhiều texture bindless
+(descriptor indexing)** và **compute shader mô phỏng 16384 particle bằng GPU** — 1 player
+điều khiển bằng WASD / mũi tên + 4 enemy có trạng thái Idle/Patrol/Chase/Attack + 1 object
+xoay, mỗi loại dùng texture riêng trong một mảng `sampler2D[]`, cộng thêm đàn particle
+plasma/ember được compute pipeline độc lập cập nhật mỗi frame rồi vẽ bằng một instanced draw.
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -20,12 +21,15 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ + test phím/FSM, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ + test phím/FSM + visual test 3000 frame, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy FSM + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
-| Camera | 1 `CameraUBO` (`view * projection`, 64 byte) cập nhật 1 lần/frame, dùng chung cho mọi sprite |
+| Camera | 1 `CameraUBO` (`view * projection`, 64 byte) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle |
 | Model + tint + texture | Push constant 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte padding) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
 | AI / va chạm | 4 enemy FSM Idle/Patrol/Chase/Attack (C++ thuần trong `src/game.cpp`), AABB player–enemy, log `Hit` khi chồng lấn |
+| Compute particles | Compute pipeline riêng (`particle.comp`, 256 invocation/workgroup, 64 workgroup/frame), SSBO 16384 × 32 byte = 512 KiB (`HOST_VISIBLE \| DEVICE_LOCAL`), binding 2 (vertex + compute), barrier `COMPUTE → VERTEX`, push constant compute 96 byte |
+| Vẽ particle | `particle.vert` + `particle.frag`, 1 instanced draw `vkCmdDraw(4, 16384)` (triangle-strip quad đọc SSBO qua `gl_InstanceIndex`), additive blend, không cần vertex buffer |
+| Hiệu năng | Compute dispatch ~0.004 ms/frame (GPU timestamp), 1280×720 ~120 FPS (3000 frame: avg 0.004 ms, 119.7 FPS) |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ## Cấu trúc
@@ -37,7 +41,10 @@ vulkan_and_game/
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
 ├── shaders/
 │   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO viewProj + push constant model + textureIndex
-│   └── sprite.frag         # sample textures[textureIndex] (bindless), nhân tint theo trạng thái FSM (xám/xanh/vàng/đỏ)
+│   ├── sprite.frag         # sample textures[textureIndex] (bindless), nhân tint theo trạng thái FSM (xám/xanh/vàng/đỏ)
+│   ├── particle.comp       # compute: cập nhật pos/vel cho 16384 particle trong SSBO (hút về player, nổ khi Attack, dội biên)
+│   ├── particle.vert       # instanced quad: đọc particle SSBO qua gl_InstanceIndex, nhân camera.viewProj
+│   └── particle.frag       # đĩa sáng mềm thủ tục (không cần texture), additive blend
 ├── textures/
 │   ├── player.png          # badge "V VULKAN" 512×512 RGBA — player (bindless slot 0)
 │   ├── enemy_idle.png      # badge "GUARD" vuông bo góc, xám trung tính — enemy Idle/Patrol (slot 1)
@@ -50,7 +57,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 7 phần mở rộng (Vulkan + game loop)
+    ├── main.cpp            # toàn bộ 10 bước + 8 phần mở rộng (Vulkan + game loop + compute particles)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, updateEnemy (FSM)
     └── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
@@ -93,6 +100,13 @@ Player dùng `player.png` (badge "V VULKAN" nhiều màu), object xoay dùng `ob
 quay về `Patrol`. Console in `[FSM] enemy[i]: Old -> New (dist=...)` mỗi lần đổi trạng thái và
 `Hit: player-enemy[i]` khi AABB của player chồng lấn enemy (chỉ in lúc bắt đầu va chạm).
 Bước này **chưa có phản ứng va chạm** (không đẩy nhau, không mất máu) — chỉ phát hiện và log.
+
+Nền màn hình luôn có **16384 particle** (Mở rộng 8): 60% plasma xanh bị hút xoáy về phía
+player rồi "bị hấp thụ" để hồi sinh ở chỗ khác, 40% ember cam trôi tự do; khi enemy ở trạng
+thái `Attack`, sóng xung kích đẩy các particle gần đó bật ra ngoài. Particle không ảnh hưởng
+va chạm/FSM. Mỗi frame console in `[Particles] frame N: 16384 particles, 64x256 workgroups,
+compute dispatch = 0.004 ms (GPU)`; khi thoát in `Particle summary: ...` (avg/min/max dispatch
++ FPS).
 
 Hoặc bằng PowerShell:
 
@@ -282,6 +296,10 @@ CMake dùng `glslc`:
 ```cmake
 glslc -fshader-stage=vert --target-env=vulkan1.3 sprite.vert -o sprite.vert.spv
 glslc -fshader-stage=frag --target-env=vulkan1.3 sprite.frag -o sprite.frag.spv
+# Mở rộng 8 (compute particles):
+glslc -fshader-stage=comp --target-env=vulkan1.3 particle.comp -o particle.comp.spv
+glslc -fshader-stage=vert --target-env=vulkan1.3 particle.vert -o particle.vert.spv
+glslc -fshader-stage=frag --target-env=vulkan1.3 particle.frag -o particle.frag.spv
 ```
 
 `createGraphicsPipeline()`:
@@ -293,24 +311,34 @@ glslc -fshader-stage=frag --target-env=vulkan1.3 sprite.frag -o sprite.frag.spv
 - Dynamic state `VIEWPORT` + `SCISSOR` (set lúc record command buffer).
 - Không depth/stencil, không cull; **alpha blend bật** (SRC_ALPHA / ONE_MINUS_SRC_ALPHA)
   để góc trong suốt của sprite hiển thị đúng.
-- Pipeline layout có 1 descriptor set layout (UBO camera + mảng bindless `sampler2D[8]`) và
-  1 push constant range: `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`,
-  offset 0, size `sizeof(PushConstants)` = 96 byte (`mat4 model` + `vec4 tint` +
-  `int32_t textureIndex` + 12 byte padding).
+- Pipeline layout có 1 descriptor set layout (UBO camera + mảng bindless `sampler2D[8]` +
+  SSBO particle ở binding 2) và 1 push constant range:
+  `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT`, offset 0, size
+  `sizeof(PushConstants)` = 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` +
+  12 byte padding).
+
+Ngoài ra còn 2 pipeline nữa: `particlePipeline_` (graphics, vẽ particle) và
+`computePipeline_` (compute, mô phỏng particle) — xem **Mở rộng 8**.
 
 ## Bước 9 — Command buffer + vòng lặp
 
 `recordCommandBuffer()` ghi:
 
 ```
+barrier WAR (VERTEX -> COMPUTE) cho particle SSBO
+bind compute pipeline + descriptor set của frame + push constant compute (96 byte)
+vkCmdDispatch(64, 1, 1)            -- particle.comp cập nhật 16384 particle trong SSBO
+barrier RAW (COMPUTE -> VERTEX) cho particle SSBO
 begin render pass (clear màu nền 0.03, 0.03, 0.05)
-bind pipeline
+bind pipeline sprite
 set viewport + scissor theo extent
 bind vertex buffer + index buffer (uint32)
-bind descriptor set của frame (UBO camera + mảng bindless textures[8])
+bind descriptor set của frame (UBO camera + mảng bindless textures[8] + particle SSBO)
 for mỗi entity:
     vkCmdPushConstants(model + tint + textureIndex, 96 byte, VERTEX|FRAGMENT)
     vkCmdDrawIndexed(6 index)
+bind particle pipeline + descriptor set của frame
+vkCmdDraw(4, 16384)                -- 1 instanced draw: quad 4 đỉnh × 16384 particle
 end render pass
 ```
 
@@ -743,11 +771,14 @@ writes[1].pImageInfo = imageInfos.data();
 Log khởi động:
 
 ```
-Descriptor set layout created (0: camera UBO, 1: bindless sampler2D[8] runtime array, PARTIALLY_BOUND_BIT).
+Descriptor set layout created (0: camera UBO, 1: bindless sampler2D[8] runtime array (PARTIALLY_BOUND_BIT), 2: particle SSBO (vertex+compute)).
 Graphics pipeline created (push constants: 96-byte model + tint + textureIndex).
-Descriptor pool created (2 sets, 16 sampled-image slots).
-Descriptor sets written (UBO + 4/8 bindless texture slots per set, 4 left unbound).
+Descriptor pool created (2 sets, 16 sampled-image slots, 2 storage-buffer slots).
+Descriptor sets written (UBO + 4/8 bindless texture slots + particle SSBO (524288 bytes) per set, 4 texture slots left unbound).
 ```
+
+(Binding 2 `particle SSBO` và 2 storage-buffer slot được thêm ở Mở rộng 8; phần bindless
+texture ở binding 1 không đổi.)
 
 ### Push constant 96 byte + shader
 
@@ -829,6 +860,242 @@ vkCmdDrawIndexed(commandBuffer, static_cast<uint32_t>(indices_.size()), 1, 0, 0,
 
 ---
 
+## Mở rộng 8 — Compute Shader: mô phỏng particle bằng GPU
+
+Thêm một **compute pipeline độc lập** (`computePipeline_`) mô phỏng **16384 particle** trên
+GPU mỗi frame. Toàn bộ trạng thái particle nằm trong một **SSBO** (binding 2, 512 KiB):
+compute shader `particle.comp` đọc/ghi SSBO để cập nhật vị trí + vận tốc theo `dt`, sau đó
+một **graphics pipeline riêng** (`particlePipeline_`, `particle.vert` + `particle.frag`) đọc
+cùng SSBO và vẽ tất cả particle bằng **một instanced draw duy nhất**
+`vkCmdDraw(4, 16384)` — không cần vertex buffer, không cần upload lại gì từ CPU. 6 entity,
+FSM, AABB, 4 texture bindless, camera UBO, push constant 96 byte của sprite và resize giữ
+nguyên hành vi.
+
+Luồng một frame (tất cả trong cùng command buffer, cùng queue graphics+compute):
+
+```
+recordCommandBuffer(frameIndex):
+    barrier WAR  VERTEX  -> COMPUTE  (SSBO read -> SSBO write)
+    timestamp start
+    bind compute pipeline + descriptorSets_[frameIndex] + push constant compute (96 B)
+    vkCmdDispatch(64, 1, 1)                  -- 64 workgroup × 256 invocation = 16384 particle
+    timestamp end
+    barrier RAW  COMPUTE -> VERTEX   (SSBO write -> SSBO read)
+    render pass:
+        vẽ 6 sprite như cũ (bindless)
+        bind particlePipeline_ + descriptorSets_[frameIndex]
+        vkCmdDraw(4, 16384)                  -- 16384 instance × quad 4 đỉnh (triangle strip)
+    end render pass
+```
+
+### SSBO particle (16384 × 32 byte)
+
+Chọn **16384** particle (mức cao nhất trong yêu cầu 8192 hoặc 16384); mỗi particle 32 byte
+(`std430`, `vec4`-friendly):
+
+```cpp
+constexpr uint32_t kParticleCount = 16384;
+constexpr uint32_t kParticleWorkgroupSize = 256;
+constexpr uint32_t kParticleWorkgroups = (kParticleCount + kParticleWorkgroupSize - 1) / 256;  // 64
+constexpr uint32_t kMaxAttackSources = 4;  // 4 enemy FSM (entities_[1..4])
+
+struct Particle {
+    Vec2 pos;    // offset 0:  world position trên mặt phẳng z = 0
+    Vec2 vel;    // offset 8:  world velocity (units / second)
+    float life;  // offset 16: số giây còn lại; <= 0 thì hồi sinh
+    float seed;  // offset 20: random [0, 1) cố định cho từng particle
+    float size;  // offset 24: nửa cạnh quad (world units)
+    float type;  // offset 28: 0 = plasma (bị hút về player), 1 = ember (trôi tự do)
+};
+static_assert(sizeof(Particle) == 32, ...);
+static_assert(offsetof(Particle, life) == 16, ...);
+static_assert(offsetof(Particle, type) == 28, ...);
+```
+
+`createParticleBuffer()` (gọi trong `initVulkan()` trước `createDescriptorSets()`):
+
+- `VkBuffer` usage `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`, size `16384 × 32 = 524288` byte.
+- Cấp phát memory ưu tiên `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` (trên RX 7600 có
+  ReBAR nên tìm thấy ngay memory type này — particle nằm trong VRAM mà CPU vẫn map được để
+  upload lần đầu); nếu GPU không có memory type đó thì fallback `HOST_VISIBLE | HOST_COHERENT`.
+  `tryFindMemoryType()` trả `std::optional`, `findMemoryType()` gọi lại nó và ném lỗi nếu không có.
+- Sinh dữ liệu ban đầu bằng `std::mt19937(0x5EED2026)` (cố định, chạy lại ra cùng ảnh):
+  `type = (i % 5 < 3) ? plasma : ember` → **9831 plasma + 6553 ember**; `seed`, `size`
+  (plasma 0.0055–0.0105, ember 0.0065–0.0130), `pos` rải trong 93% khung nhìn, `life` ngẫu
+  nhiên (0.4 → 5.5 s plasma / 7.0 s ember), `vel` hướng ngẫu nhiên tốc độ nhỏ.
+- Upload lần đầu: `vkMapMemory` → `std::memcpy` 524288 byte → `vkUnmapMemory`; sau đó GPU
+  toàn quyền sở hữu buffer (CPU không ghi thêm).
+
+Log khởi động:
+
+```
+Particle SSBO created: 16384 particles x 32 bytes = 524288 bytes (9831 plasma + 6553 embers), memory = HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL; initial upload 524288 bytes via vkMapMemory.
+```
+
+### Compute shader `particle.comp`
+
+- `layout(local_size_x = 256) in;` → mỗi invocation xử lý một particle: `index = gl_GlobalInvocationID.x`,
+  `vkCmdDispatch(64, 1, 1)` phủ đủ 16384 particle.
+- SSBO khai báo `layout(std430, set = 0, binding = 2) buffer ParticleBuffer { Particle particles[]; };`
+  (mảng runtime, kích thước thật lấy từ descriptor buffer range 524288 byte).
+- Push constant compute **96 byte** (`ComputePushConstants`), CPU điền mỗi frame từ trạng thái
+  game thật trong `recordCommandBuffer()`:
+
+| Offset | Kích thước | Trường | Ý nghĩa |
+|---|---|---|---|
+| 0 | 16 | `vec4 player` | `xy` = vị trí player, `z` = `dt` (giây), `w` = `simulationTime_` (thời gian tích lũy) |
+| 16 | 16 | `vec4 bounds` | `xy` = nửa chiều rộng / nửa chiều cao khung nhìn (`viewBounds()`) |
+| 32 | 64 | `vec4 attacks[4]` | mỗi enemy: `xy` = vị trí, `z` = 1 nếu `state == Attack`, `w` = `pulse = 0.55 + 0.45·sin(stateTime·18)` (cùng nhịp với scale nhấp nháy của enemy) |
+
+  Enemy không ở `Attack` để `0` (zero-initialized). `static_assert` kiểm tra `sizeof == 96`,
+  `alignof == 16`, `offsetof(bounds) == 16`, `offsetof(attacks) == 32`.
+
+Vật lý mỗi particle (bán ngầm định, `dt = clamp(pc.player.z, 0, 0.1)`):
+
+| Loại | Lực / hành vi |
+|---|---|
+| Plasma (`type < 0.5`) | Hút về player: `pull = 0.90 · d / (d² + 0.08)` (lõi mềm, không nổ tung khi tới sát) + lực tiếp tuyến `kSwirl = 0.75` tạo xoắn ốc; vào trong `kAbsorbRadius = 0.17` thì `life = 0` (bị player hấp thụ → hồi sinh) |
+| Ember (`type >= 0.5`) | Trôi theo flow field `sin/cos` phụ thuộc thời gian + `seed` (biên độ `kDrift = 0.16`) và lực nâng nhẹ `+0.03` |
+| Enemy `Attack` | Sóng xung kích hướng tâm từ enemy: trong bán kính `kBurstRadius = 0.78`, `acc += n · 17.0 · (1 − d/R)² · pulse` — particle gần enemy bị đẩy bật ra, falloff bậc hai, cường độ theo nhịp `pulse` |
+| Chung | `vel += acc·dt`; giảm chấn `vel *= exp(−k·dt)` (`kDampPlasma = 1.10`, `kDampEmber = 0.35`); giới hạn tốc độ `kMaxSpeed = 2.6`; `pos += vel·dt` |
+| Biên màn hình | Clamp `pos` vào `±(halfSize − 0.015)` và dội vận tốc `vel = ∓|vel|·0.68` (bounce) |
+| Hết `life` | Hồi sinh: random PCG (`pcg()`) từ `seed ^ uint(t·997) ^ index`; vị trí mới trong 93% khung nhìn (tránh vùng bán kính 0.28 quanh player), vận tốc ban đầu hướng về player + tiếp tuyến (plasma) hoặc hướng ngẫu nhiên (ember), `life` mới 1.8 → 5.5/7.0 s |
+
+Kết quả ghi lại `particles[index] = p;`. Logic hồi sinh nằm ngay trong shader nên không cần
+CPU đọc/ghi SSBO sau lần upload đầu.
+
+### Descriptor binding 2 + pipeline layout + pipeline
+
+- **Descriptor set layout** (dùng chung cho cả 3 pipeline) thêm binding 2:
+  `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`, `descriptorCount = 1`, stage
+  `VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT` (vertex đọc, compute ghi).
+  `bindingFlags = {0, PARTIALLY_BOUND, 0}`; `bindingCount = 3`.
+- **Descriptor pool**: thêm `kMaxFramesInFlight = 2` slot `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`.
+- **`createDescriptorSets()`**: mỗi set ghi thêm 1 `VkWriteDescriptorSet` cho binding 2 với
+  `VkDescriptorBufferInfo{particleBuffer_, 0, 524288}` — cả 2 set cùng trỏ vào **một** SSBO
+  duy nhất (an toàn vì mọi truy cập được barrier tuần tự hóa trên cùng một queue).
+- **`createComputePipeline()`** (gọi 1 lần trong `initVulkan()`): nạp `shaders/particle.comp.spv`,
+  tạo `computePipelineLayout_` = `descriptorSetLayout_` + 1 push constant range
+  `VK_SHADER_STAGE_COMPUTE_BIT`, offset 0, size 96 byte; `vkCreateComputePipelines`.
+- **`createParticlePipeline()`** (gọi trong `initVulkan()` và cả trong `recreateSwapchain()`
+  vì gắn với `renderPass_`): nạp `particle.vert.spv` + `particle.frag.spv`; **không** có
+  vertex binding/attribute; topology `TRIANGLE_STRIP`; dynamic state `VIEWPORT + SCISSOR`;
+  cull none; **additive blending** (`ONE, ONE` cho cả color và alpha) để particle cộng sáng
+  lên trên sprite đã vẽ; `particlePipelineLayout_` = `descriptorSetLayout_` (không push constant).
+
+Queue: dùng chung **queue family 0** (flags `GRAPHICS|COMPUTE|TRANSFER|SPARSE`, present = yes)
+và cùng `graphicsQueue_`; compute + graphics nằm chung 1 `vkQueueSubmit` mỗi frame nên không
+cần semaphore phụ hay queue riêng.
+
+### Đồng bộ: barrier + đo thời gian bằng GPU timestamp
+
+Trong `recordCommandBuffer()` (trước `vkCmdBeginRenderPass`):
+
+```cpp
+// WAR: frame trước (vertex shader) đọc SSBO xong mới cho compute frame này ghi đè.
+vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, ...);  // SHADER_READ -> SHADER_WRITE
+// timestamp start (COMPUTE_SHADER) -> bind compute -> push constants -> vkCmdDispatch(64,1,1) -> timestamp end
+// RAW: compute ghi SSBO xong thì vertex shader mới được đọc.
+vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, ...);  // SHADER_WRITE -> SHADER_READ
+```
+
+- Cả 2 barrier là `VkMemoryBarrier` (`srcAccessMask`/`dstAccessMask` `SHADER_WRITE` ↔
+  `SHADER_READ`); barrier WAR cần thiết vì frame N+1 dùng lại đúng SSBO đó. Trên thực tế
+  fence/frame-in-flight đã chờ frame trước xong trước khi record, nhưng barrier vẫn được ghi
+  để đúng chuẩn trong cùng command buffer.
+- **Đo thời gian dispatch mỗi frame**: `createTimestampQueryPool()` tạo `VkQueryPool`
+  `VK_QUERY_TYPE_TIMESTAMP` với `2 × kMaxFramesInFlight = 4` query (2 mốc/frame slot).
+  Trước/sau `vkCmdDispatch` ghi `vkCmdWriteTimestamp` ở stage `COMPUTE_SHADER`; đầu mỗi frame
+  `render()` gọi `collectParticleTiming(currentFrame_)` **sau** `vkWaitForFences` để đọc kết
+  quả của frame trước dùng slot đó (`vkGetQueryPoolResults`, `VK_QUERY_RESULT_64_BIT`), đổi ra
+  ms bằng `limits.timestampPeriod` (RX 7600: 10 ns/tick, 64 valid bits). Cuối chương trình,
+  sau `vkDeviceWaitIdle`, đọc nốt 2 slot còn lại rồi in tổng kết. Nếu queue không hỗ trợ
+  timestamp (`timestampValidBits == 0`) thì bỏ qua đo và vẫn chạy bình thường.
+
+Log mỗi frame + tổng kết (chạy `run.bat --frames 120`):
+
+```
+[Particles] frame 1: 16384 particles, 64x256 workgroups, compute dispatch = 0.033 ms (GPU)
+[Particles] frame 2: 16384 particles, 64x256 workgroups, compute dispatch = 0.004 ms (GPU)
+...
+[Particles] frame 120: 16384 particles, 64x256 workgroups, compute dispatch = 0.004 ms (GPU)
+Particle summary: 16384 particles, 120 frames, 120 GPU timer samples, compute dispatch avg 0.004 ms (min 0.003 ms, max 0.033 ms); wall 0.990 s = 121.3 FPS.
+```
+
+(Frame 1 = 0.033 ms là outlier lúc pipeline vừa "nóng"; các frame sau ổn định 0.003–0.004 ms.)
+
+### Vẽ particle: instanced draw + additive blend
+
+`particle.vert`:
+
+```glsl
+layout(std430, set = 0, binding = 2) readonly buffer ParticleBuffer { Particle particles[]; } particleBuffer;
+// ...
+const Particle p = particleBuffer.particles[gl_InstanceIndex];
+// gl_VertexIndex 0..3 -> góc (-1,-1) (1,-1) (-1,1) (1,1) của triangle strip
+const vec2 corner = vec2(float(gl_VertexIndex & 1u), float((gl_VertexIndex >> 1u) & 1u)) * 2.0 - 1.0;
+gl_Position = camera.viewProj * vec4(p.pos + corner * p.size, 0.0, 1.0);
+```
+
+- **Không có vertex buffer**: 4 đỉnh của quad sinh từ `gl_VertexIndex`, mỗi instance là 1
+  particle lấy từ SSBO theo `gl_InstanceIndex`; 1 lệnh duy nhất `vkCmdDraw(cmd, 4, 16384, 0, 0)`
+  (đặt sau vòng lặp 6 sprite, bind `particlePipeline_` + `descriptorSets_[frameIndex]`).
+- Màu trong vertex shader: plasma **cyan → tím** (`mix` theo `seed`), ember **hổ phách → cam**;
+  alpha mờ dần khi `life` gần hết (`smoothstep(0.0, 0.55, life)`) và sáng hơn khi tốc độ cao
+  (lúc bị sóng Attack đẩy bật ra).
+- `particle.frag`: đĩa sáng thủ tục không cần texture — `r2 = dot(fragUV, fragUV)`, `glow =
+  (1−r2)²`, `core = smoothstep(0.30, 0.0, r2)`, nhân hệ số `inside = (r2 < 1) ? 1 : 0` thay vì
+  `discard`. Lý do: `discard` làm `glslc --target-env=vulkan1.3` sinh capability
+  `DemoteToHelperInvocation` (đòi bật `VkPhysicalDeviceVulkan13Features::shaderDemoteToHelperInvocation`,
+  validation báo lỗi); với additive blend (`ONE, ONE`) thì fragment ngoài hình tròn xuất
+  `vec4(0)` tương đương hoàn toàn mà không cần feature đó.
+- Vẽ particle **sau** sprite + additive blend nên particle nào cũng cộng sáng lên sprite/thứ
+  tự vẽ không quan trọng — không cần depth buffer hay sort.
+
+### Kiểm chứng
+
+- `build.bat`: build sạch, **0 warning** (GCC `-Wall -Wextra`); 5 shader SPIR-V được compile
+  (`sprite.vert/frag`, `particle.comp/vert/frag`).
+- `run.bat --frames 120`: exit 0, **0** dòng `[Vulkan WARNING/ERROR]`; log đủ
+  `Particle graphics pipeline created ...`, `Compute pipeline created (particle.comp: 256
+  invocations/workgroup, 64 workgroups/frame, 96-byte push constants, same graphics+compute queue family)`,
+  `Particle SSBO created: 16384 particles x 32 bytes = 524288 bytes (9831 plasma + 6553 embers),
+  memory = HOST_VISIBLE | HOST_COHERENT | DEVICE_LOCAL`, `Timestamp query pool created (4 queries,
+  64 valid bits, timestampPeriod = 10 ns/tick)`; 120 dòng `[Particles] frame ...` với
+  dispatch **trung bình 0.004 ms** (min 0.003, max 0.033 — frame đầu); tổng kết 120 samples,
+  wall 0.990 s = **121.3 FPS**; log FSM/AABB bình thường.
+- Resize cửa sổ (300 frame ẩn, đổi sang 900×600): `Swapchain recreated for 884x561` (2 lần),
+  0 WARNING/ERROR, 300 samples, avg 0.004 ms, 2.519 s = 119.1 FPS — `particlePipeline_` được
+  tạo lại cùng swapchain, compute pipeline/SSBO/query pool giữ nguyên.
+- Visual test 3000 frame (cùng kịch bản WASD + chụp ảnh của Mở rộng 6/7): 0 WARNING/ERROR,
+  log FSM/Hit giống hệt bước 4 (`Idle -> Patrol` ×4, enemy[2]/enemy[3] `Patrol -> Chase ->
+  Attack -> Chase -> Patrol`, `Hit: player-enemy[2]`, `Hit: player-enemy[3]`), 3000 dòng
+  `[Particles]`, tổng kết avg **0.004 ms** (min 0.003, max 0.027), 3000 frame / 25.055 s =
+  **119.7 FPS**. Ảnh chụp xác nhận: lúc đầu particle rải đều khắp nền; sau ~2.5 s plasma hội
+  tụ thành vòng xoáy quanh player trong khi ember trôi rải rác; khi player chạy lên góc phải
+  thì dòng particle bám theo và vùng quanh enemy `Attack` (đỏ) bị sóng xung kích đẩy bật ra;
+  sprite/4 texture bindless/FSM màu sắc không đổi.
+- Hiệu năng: compute chỉ ~0.004 ms/frame trên RX 7600 nên không thấy tụt FPS (120→119.7 FPS
+  giữa 120 frame và 3000 frame, không có frame nào tụt bất thường).
+
+### Ghi chú / giới hạn
+
+- Chọn 16384 particle (8192 cũng chạy tốt — chỉ cần đổi `kParticleCount`, `kParticleWorkgroups`
+  tự tính lại; SSBO 256 KiB). Toàn bộ mô phỏng nằm trên GPU: sau lần upload đầu CPU không
+  đọc/ghi SSBO, chỉ đẩy 96 byte push constant mỗi frame.
+- Đây là particle trang trí (không va chạm với player/enemy/object, không ảnh hưởng FSM hay
+  AABB); hồi sinh dùng random PCG ngay trong shader, không cần bảng particle chết trên CPU.
+- Dùng chung queue family với graphics (đúng yêu cầu "nếu tiện"), chưa tách queue compute
+  riêng hay dùng timeline semaphore; timestamp đo trên chính queue đó.
+- Không có depth test/sort; additive blend + vẽ sau sprite đủ đẹp và đúng thứ tự hình ảnh.
+- Muốn tăng/giảm mật độ hoặc lực: sửa `kParticleCount` (CPU + log) và các hằng số
+  `kAttract`, `kSwirl`, `kBurstForce`, `kBurstRadius`, `kMaxSpeed`, `kDamp*` trong
+  `particle.comp`; khẩu vị màu nằm trong `particle.vert`.
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:
@@ -859,4 +1126,5 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 | `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH=%MSYS2_ROOT%\ucrt64\bin` |
 | `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
 | `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
+| `SPIR-V Capability DemoteToHelperInvocation was declared...` | `discard` trong fragment shader biên dịch với `--target-env=vulkan1.3` cần feature `shaderDemoteToHelperInvocation`; `particle.frag` không dùng `discard` (xuất 0 ngoài hình tròn, additive blend) |
 | Cửa sổ mở rồi đóng ngay | Bạn đang dùng `--frames N`; bỏ tham số để chạy liên tục |

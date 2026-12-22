@@ -35,6 +35,9 @@ file(MAKE_DIRECTORY "${SHADER_BIN_DIR}")
 
 set(VERT_SPV "${SHADER_BIN_DIR}/sprite.vert.spv")
 set(FRAG_SPV "${SHADER_BIN_DIR}/sprite.frag.spv")
+set(PARTICLE_VERT_SPV "${SHADER_BIN_DIR}/particle.vert.spv")
+set(PARTICLE_FRAG_SPV "${SHADER_BIN_DIR}/particle.frag.spv")
+set(PARTICLE_COMP_SPV "${SHADER_BIN_DIR}/particle.comp.spv")
 
 add_custom_command(
     OUTPUT "${VERT_SPV}"
@@ -52,7 +55,33 @@ add_custom_command(
     COMMENT "Compiling sprite.frag"
     VERBATIM
 )
-add_custom_target(shaders ALL DEPENDS "${VERT_SPV}" "${FRAG_SPV}")
+add_custom_command(
+    OUTPUT "${PARTICLE_VERT_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=vert --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/particle.vert" -o "${PARTICLE_VERT_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/particle.vert"
+    COMMENT "Compiling particle.vert"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${PARTICLE_FRAG_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=frag --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/particle.frag" -o "${PARTICLE_FRAG_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/particle.frag"
+    COMMENT "Compiling particle.frag"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${PARTICLE_COMP_SPV}"
+    COMMAND "${GLSLC_EXECUTABLE}" -fshader-stage=comp --target-env=vulkan1.3
+            "${SHADER_SRC_DIR}/particle.comp" -o "${PARTICLE_COMP_SPV}"
+    DEPENDS "${SHADER_SRC_DIR}/particle.comp"
+    COMMENT "Compiling particle.comp"
+    VERBATIM
+)
+add_custom_target(shaders ALL DEPENDS
+    "${VERT_SPV}" "${FRAG_SPV}"
+    "${PARTICLE_VERT_SPV}" "${PARTICLE_FRAG_SPV}" "${PARTICLE_COMP_SPV}")
 
 # --- Executable -------------------------------------------------------------
 add_executable(vulkan_and_game

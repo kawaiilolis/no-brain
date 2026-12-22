@@ -1,0 +1,165 @@
+#version 450
+
+// Compute particle simulation (step 5). One invocation updates one particle in
+// the shared SSBO (set 0, binding 2). The graphics pipeline reads the same
+// buffer in particle.vert after a COMPUTE -> VERTEX pipeline barrier.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    vec2 pos;    // world position on the z = 0 plane
+    vec2 vel;    // world velocity (units / second)
+    float life;  // seconds remaining; <= 0 respawns the particle
+    float seed;  // random [0, 1) fixed per particle
+    float size;  // half-extent of the quad in world units
+    float type;  // 0 = plasma attracted to the player, 1 = drifting ember
+};
+
+layout(std430, set = 0, binding = 2) buffer ParticleBuffer {
+    Particle particles[];
+};
+
+// 96-byte push constant block, filled every frame by the CPU from the game state.
+layout(push_constant) uniform ComputePushConstants {
+    vec4 player;        // xy = player position, z = dt (seconds), w = elapsed time
+    vec4 bounds;        // xy = visible half width / half height
+    vec4 attacks[4];    // xy = enemy position, z = 1 while in Attack, w = pulse
+} pc;
+
+// Tuning constants.
+const float kAttract = 0.90;       // plasma pull toward the player
+const float kSwirl = 0.75;         // tangential (orbiting) acceleration
+const float kCore = 0.08;          // softens the pull near the player
+const float kDampPlasma = 1.10;    // velocity damping (plasma)
+const float kDampEmber = 0.35;     // velocity damping (embers)
+const float kDrift = 0.16;         // amplitude of the ember flow field
+const float kBurstRadius = 0.78;   // enemy Attack shockwave radius (world units)
+const float kBurstForce = 17.0;    // peak outward acceleration inside the shockwave
+const float kMaxSpeed = 2.6;       // velocity clamp (world units / second)
+const float kAbsorbRadius = 0.17;  // plasma is swallowed by the player inside this radius
+const float kBounce = 0.68;        // restitution when a particle hits the screen edge
+
+// PCG hash: deterministic per-particle randomness for respawning.
+uint pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand(inout uint state) {
+    state = pcg(state);
+    return float(state & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= uint(particles.length())) {
+        return;
+    }
+
+    Particle p = particles[index];
+    const float dt = clamp(pc.player.z, 0.0, 0.1);
+    const float t = pc.player.w;
+    const vec2 playerPos = pc.player.xy;
+    const vec2 halfSize = max(pc.bounds.xy, vec2(0.05));
+    const vec2 limit = max(halfSize - vec2(0.015), vec2(0.01));
+
+    p.life -= dt;
+
+    vec2 acc = vec2(0.0);
+    const vec2 toPlayer = playerPos - p.pos;
+    const float dist = length(toPlayer);
+    const vec2 dir = toPlayer / max(dist, 1e-4);
+
+    if (p.type < 0.5) {
+        // Plasma: pulled toward the player (softened core) with a tangential swirl
+        // so particles spiral in instead of collapsing in a straight line.
+        const float pull = kAttract * dist / (dist * dist + kCore);
+        const vec2 tangent = vec2(-dir.y, dir.x);
+        acc += dir * pull + tangent * kSwirl;
+        if (dist < kAbsorbRadius) {
+            p.life = 0.0;  // absorbed by the player -> respawn below
+        }
+    } else {
+        // Embers: gentle meandering flow driven by time + seed, plus slight lift.
+        const float a = t * 0.9 + p.seed * 37.0;
+        acc += vec2(sin(a) + 0.4 * sin(a * 0.53 + 1.7),
+                    cos(a * 0.81 + 0.6)) * kDrift;
+        acc.y += 0.03;
+    }
+
+    // Enemy Attack: a soft radial shockwave pushes nearby particles outward.
+    // The pulse follows the same 18 rad/s rhythm as the enemy's attack scale.
+    for (int i = 0; i < 4; ++i) {
+        if (pc.attacks[i].z > 0.5) {
+            const vec2 away = p.pos - pc.attacks[i].xy;
+            const float d = length(away);
+            if (d < kBurstRadius) {
+                const float falloff = 1.0 - d / kBurstRadius;
+                const vec2 n = d > 1e-4 ? away / d : vec2(0.0, 1.0);
+                const float pulse = max(pc.attacks[i].w, 0.0);
+                acc += n * (kBurstForce * falloff * falloff * pulse);
+            }
+        }
+    }
+
+    const float damp = (p.type < 0.5) ? kDampPlasma : kDampEmber;
+    p.vel += acc * dt;
+    p.vel *= exp(-damp * dt);
+
+    const float speed = length(p.vel);
+    if (speed > kMaxSpeed) {
+        p.vel *= kMaxSpeed / speed;
+    }
+    p.pos += p.vel * dt;
+
+    // Screen bounds: clamp the position and bounce the velocity off the edge.
+    if (p.pos.x > limit.x) {
+        p.pos.x = limit.x;
+        p.vel.x = -abs(p.vel.x) * kBounce;
+    }
+    if (p.pos.x < -limit.x) {
+        p.pos.x = -limit.x;
+        p.vel.x = abs(p.vel.x) * kBounce;
+    }
+    if (p.pos.y > limit.y) {
+        p.pos.y = limit.y;
+        p.vel.y = -abs(p.vel.y) * kBounce;
+    }
+    if (p.pos.y < -limit.y) {
+        p.pos.y = -limit.y;
+        p.vel.y = abs(p.vel.y) * kBounce;
+    }
+
+    if (p.life <= 0.0) {
+        // Respawn at a fresh random spot inside the visible plane.
+        uint state = floatBitsToUint(p.seed) ^
+                     (uint(t * 997.0) * 2654435761u) ^ (index * 40503u);
+        const float r1 = rand(state);
+        const float r2 = rand(state);
+        const float r3 = rand(state);
+        const float r4 = rand(state);
+        const float r5 = rand(state);
+
+        vec2 spawn = (vec2(r1, r2) * 2.0 - 1.0) * halfSize * 0.93;
+        if (length(spawn - playerPos) < 0.28) {
+            spawn = -spawn * 0.85;  // do not respawn right on top of the player
+        }
+        p.pos = spawn;
+
+        const vec2 sd = playerPos - spawn;
+        const float sdist = max(length(sd), 1e-4);
+        const vec2 sdir = sd / sdist;
+        const vec2 stang = vec2(-sdir.y, sdir.x);
+        if (p.type < 0.5) {
+            // Start drifting inward + tangentially so the plasma streams toward the player.
+            p.vel = sdir * (0.18 + 0.22 * r3) + stang * (0.35 + 0.45 * r4);
+        } else {
+            const float ang = r3 * 6.2831853;
+            p.vel = vec2(cos(ang), sin(ang)) * (0.05 + 0.18 * r4);
+        }
+        const float maxLife = (p.type < 0.5) ? 5.5 : 7.0;
+        p.life = 1.8 + (maxLife - 1.8) * r5;
+    }
+
+    particles[index] = p;
+}

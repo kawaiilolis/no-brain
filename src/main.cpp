@@ -26,6 +26,10 @@
 //                                       Idle/Patrol/Chase/Attack, tint via push constants
 //   * bindless textures              -> descriptor indexing (runtime sampler2D[] array,
 //                                       PARTIALLY_BOUND_BIT), textureIndex in push constants
+//   * compute particles              -> particle.comp writes a 16384-particle SSBO
+//                                       (binding 2); barrier COMPUTE->VERTEX; particle.vert
+//                                       reads it via gl_InstanceIndex (instanced quad draw),
+//                                       GPU timestamps measure the dispatch time per frame
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -42,9 +46,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -92,6 +98,14 @@ constexpr const char* kTextureFiles[kTextureCount] = {
     "textures/enemy_chase.png",
     "textures/obstacle.png",
 };
+
+// Compute particles (step 5): one SSBO shared by particle.comp (write) and
+// particle.vert (read). 16384 particles x 32 bytes = 512 KiB.
+constexpr uint32_t kParticleCount = 16384;
+constexpr uint32_t kParticleWorkgroupSize = 256;
+constexpr uint32_t kParticleWorkgroups =
+    (kParticleCount + kParticleWorkgroupSize - 1) / kParticleWorkgroupSize;
+constexpr uint32_t kMaxAttackSources = 4;  // the 4 FSM enemies (entities_[1..4])
 
 // Gameplay / camera constants (world units at z = 0).
 constexpr float kPlayerSpeed = 1.25f;      // world units per second
@@ -404,6 +418,31 @@ struct Texture {
     VkImageView view = VK_NULL_HANDLE;
 };
 
+// One GPU particle (std430, 32 bytes): written by particle.comp, read by particle.vert.
+struct Particle {
+    Vec2 pos;    // offset 0:  world position on the z = 0 plane
+    Vec2 vel;    // offset 8:  world velocity (units / second)
+    float life;  // offset 16: seconds remaining; <= 0 respawns the particle
+    float seed;  // offset 20: random [0, 1) fixed per particle
+    float size;  // offset 24: half-extent of the quad in world units
+    float type;  // offset 28: 0 = plasma attracted to player, 1 = drifting ember
+};
+static_assert(sizeof(Particle) == 32, "Particle must match the std430 layout (32 bytes)");
+static_assert(offsetof(Particle, life) == 16, "Particle::life must be at offset 16");
+static_assert(offsetof(Particle, type) == 28, "Particle::type must be at offset 28");
+
+// Compute pass push constants (96 bytes, 16-byte aligned): per-frame simulation inputs.
+struct alignas(16) ComputePushConstants {
+    Vec4 player;                       // offset 0:  xy = player pos, z = dt, w = elapsed time
+    Vec4 bounds;                       // offset 16: xy = view half width / half height
+    Vec4 attacks[kMaxAttackSources];   // offset 32: xy = enemy pos, z = attacking (0/1), w = pulse
+};
+static_assert(sizeof(ComputePushConstants) == 96,
+              "Compute push constant block must be 16 + 16 + 4 * 16 = 96 bytes");
+static_assert(alignof(ComputePushConstants) == 16, "Compute push constants must be 16-byte aligned");
+static_assert(offsetof(ComputePushConstants, bounds) == 16, "bounds must be at offset 16");
+static_assert(offsetof(ComputePushConstants, attacks) == 32, "attacks must be at offset 32");
+
 // ---------------------------------------------------------------- state colours / entity factories
 
 // Enemy FSM colour (multiplied with the texture in the fragment shader):
@@ -553,6 +592,8 @@ private:
         createRenderPass();
         createDescriptorSetLayout();
         createGraphicsPipeline();
+        createParticlePipeline();  // depends on renderPass_ + descriptorSetLayout_
+        createComputePipeline();   // depends on descriptorSetLayout_
         createFramebuffers();
         createCommandPool();
         createTextureSampler();
@@ -560,8 +601,10 @@ private:
         createVertexBuffer();
         createIndexBuffer();
         createUniformBuffers();
+        createParticleBuffer();    // SSBO must exist before createDescriptorSets()
         createDescriptorPool();
         createDescriptorSets();
+        createTimestampQueryPool();
         createCommandBuffers();
         createSyncObjects();
     }
@@ -1125,10 +1168,12 @@ private:
         std::cout << "Render pass created (clear -> present).\n";
     }
 
-    // Descriptor set layout: binding 0 = camera UBO (vertex shader), binding 1 =
-    // bindless combined image sampler array with kMaxTextures slots (fragment
-    // shader, runtime-sized sampler2D[]). PARTIALLY_BOUND_BIT lets the slots that
-    // hold no texture stay unbound as long as no draw indexes them.
+    // Descriptor set layout shared by the graphics, particle and compute pipelines:
+    //   binding 0 = camera UBO (vertex shader)
+    //   binding 1 = bindless combined image sampler array with kMaxTextures slots
+    //               (fragment shader, runtime-sized sampler2D[], PARTIALLY_BOUND_BIT)
+    //   binding 2 = particle storage buffer (compute shader writes, particle vertex
+    //               shader reads; 16384 particles x 32 bytes)
     void createDescriptorSetLayout() {
         VkDescriptorSetLayoutBinding uboBinding{};
         uboBinding.binding = 0;
@@ -1142,21 +1187,31 @@ private:
         textureBinding.descriptorCount = kMaxTextures;  // maximum size of textures[]
         textureBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
-        const VkDescriptorSetLayoutBinding bindings[] = {uboBinding, textureBinding};
+        VkDescriptorSetLayoutBinding particleBinding{};
+        particleBinding.binding = 2;
+        particleBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        particleBinding.descriptorCount = 1;
+        particleBinding.stageFlags =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+
+        const VkDescriptorSetLayoutBinding bindings[] = {
+            uboBinding, textureBinding, particleBinding,
+        };
         const VkDescriptorBindingFlags bindingFlags[] = {
             0,
             VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+            0,
         };
         VkDescriptorSetLayoutBindingFlagsCreateInfo bindingFlagsInfo{};
         bindingFlagsInfo.sType =
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-        bindingFlagsInfo.bindingCount = 2;
+        bindingFlagsInfo.bindingCount = 3;
         bindingFlagsInfo.pBindingFlags = bindingFlags;
 
         VkDescriptorSetLayoutCreateInfo layoutInfo{};
         layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         layoutInfo.pNext = &bindingFlagsInfo;
-        layoutInfo.bindingCount = 2;
+        layoutInfo.bindingCount = 3;
         layoutInfo.pBindings = bindings;
 
         check(vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr,
@@ -1164,7 +1219,9 @@ private:
               "vkCreateDescriptorSetLayout");
         std::cout << "Descriptor set layout created (0: camera UBO, 1: bindless "
                      "sampler2D["
-                  << kMaxTextures << "] runtime array, PARTIALLY_BOUND_BIT).\n";
+                  << kMaxTextures
+                  << "] runtime array (PARTIALLY_BOUND_BIT), 2: particle SSBO "
+                     "(vertex+compute)).\n";
     }
 
     static VkVertexInputBindingDescription vertexBindingDescription() {
@@ -1335,6 +1392,175 @@ private:
         return module;
     }
 
+    // Step 5 (compute particles): graphics pipeline used to draw every particle as
+    // an instanced quad. No vertex buffer: particle.vert builds the 4 triangle-strip
+    // corners from gl_VertexIndex and reads the particle SSBO (binding 2) with
+    // gl_InstanceIndex. Additive blending makes the particles glow over the sprites.
+    void createParticlePipeline() {
+        const std::filesystem::path vertPath = findAsset("shaders/particle.vert.spv");
+        const std::filesystem::path fragPath = findAsset("shaders/particle.frag.spv");
+        std::cout << "Loading particle shaders:\n  " << vertPath.string() << "\n  "
+                  << fragPath.string() << "\n";
+
+        VkShaderModule vertModule = createShaderModule(readFile(vertPath));
+        VkShaderModule fragModule = createShaderModule(readFile(fragPath));
+
+        VkPipelineShaderStageCreateInfo vertStage{};
+        vertStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        vertStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+        vertStage.module = vertModule;
+        vertStage.pName = "main";
+
+        VkPipelineShaderStageCreateInfo fragStage{};
+        fragStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        fragStage.module = fragModule;
+        fragStage.pName = "main";
+
+        const VkPipelineShaderStageCreateInfo shaderStages[] = {vertStage, fragStage};
+
+        // No vertex bindings / attributes: positions come from the particle SSBO.
+        VkPipelineVertexInputStateCreateInfo vertexInput{};
+        vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vertexInput.vertexBindingDescriptionCount = 0;
+        vertexInput.vertexAttributeDescriptionCount = 0;
+
+        VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
+        inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+        inputAssembly.primitiveRestartEnable = VK_FALSE;
+
+        VkPipelineViewportStateCreateInfo viewportState{};
+        viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        viewportState.viewportCount = 1;
+        viewportState.scissorCount = 1;
+
+        VkPipelineRasterizationStateCreateInfo rasterizer{};
+        rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rasterizer.depthClampEnable = VK_FALSE;
+        rasterizer.rasterizerDiscardEnable = VK_FALSE;
+        rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+        rasterizer.lineWidth = 1.0f;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
+        rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rasterizer.depthBiasEnable = VK_FALSE;
+
+        VkPipelineMultisampleStateCreateInfo multisampling{};
+        multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        multisampling.sampleShadingEnable = VK_FALSE;
+
+        // Additive blending: fragments add light on top of whatever was drawn before.
+        VkPipelineColorBlendAttachmentState colorBlendAttachment{};
+        colorBlendAttachment.blendEnable = VK_TRUE;
+        colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+        colorBlendAttachment.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+        VkPipelineColorBlendStateCreateInfo colorBlending{};
+        colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        colorBlending.logicOpEnable = VK_FALSE;
+        colorBlending.attachmentCount = 1;
+        colorBlending.pAttachments = &colorBlendAttachment;
+
+        const VkDynamicState dynamicStates[] = {
+            VK_DYNAMIC_STATE_VIEWPORT,
+            VK_DYNAMIC_STATE_SCISSOR,
+        };
+        VkPipelineDynamicStateCreateInfo dynamicState{};
+        dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dynamicState.dynamicStateCount = 2;
+        dynamicState.pDynamicStates = dynamicStates;
+
+        // Same descriptor set layout as the sprite pipeline (camera UBO + SSBO),
+        // but no push constants are needed for particles.
+        VkPipelineLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layoutInfo.setLayoutCount = 1;
+        layoutInfo.pSetLayouts = &descriptorSetLayout_;
+        check(vkCreatePipelineLayout(device_, &layoutInfo, nullptr,
+                                     &particlePipelineLayout_),
+              "vkCreatePipelineLayout");
+
+        VkGraphicsPipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.stageCount = 2;
+        pipelineInfo.pStages = shaderStages;
+        pipelineInfo.pVertexInputState = &vertexInput;
+        pipelineInfo.pInputAssemblyState = &inputAssembly;
+        pipelineInfo.pViewportState = &viewportState;
+        pipelineInfo.pRasterizationState = &rasterizer;
+        pipelineInfo.pMultisampleState = &multisampling;
+        pipelineInfo.pColorBlendState = &colorBlending;
+        pipelineInfo.pDynamicState = &dynamicState;
+        pipelineInfo.layout = particlePipelineLayout_;
+        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.subpass = 0;
+        pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+
+        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+                                        nullptr, &particlePipeline_),
+              "vkCreateGraphicsPipelines");
+
+        vkDestroyShaderModule(device_, fragModule, nullptr);
+        vkDestroyShaderModule(device_, vertModule, nullptr);
+
+        std::cout << "Particle graphics pipeline created (TRIANGLE_STRIP quad, "
+                     "instanced draw, additive blend).\n";
+    }
+
+    // Step 5 (compute particles): standalone compute pipeline. Its pipeline layout
+    // uses the shared descriptor set (binding 2 = particle SSBO) and 96 bytes of
+    // compute push constants (player, dt, bounds, enemy attack sources).
+    void createComputePipeline() {
+        const std::filesystem::path compPath = findAsset("shaders/particle.comp.spv");
+        std::cout << "Loading compute shader:\n  " << compPath.string() << "\n";
+
+        VkShaderModule compModule = createShaderModule(readFile(compPath));
+
+        VkPipelineShaderStageCreateInfo stage{};
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = compModule;
+        stage.pName = "main";
+
+        const VkPushConstantRange pushConstantRange{
+            VK_SHADER_STAGE_COMPUTE_BIT,
+            0,
+            sizeof(ComputePushConstants),
+        };
+        VkPipelineLayoutCreateInfo layoutInfo{};
+        layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        layoutInfo.setLayoutCount = 1;
+        layoutInfo.pSetLayouts = &descriptorSetLayout_;
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &pushConstantRange;
+        check(vkCreatePipelineLayout(device_, &layoutInfo, nullptr,
+                                     &computePipelineLayout_),
+              "vkCreatePipelineLayout");
+
+        VkComputePipelineCreateInfo pipelineInfo{};
+        pipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        pipelineInfo.stage = stage;
+        pipelineInfo.layout = computePipelineLayout_;
+        pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
+        check(vkCreateComputePipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo,
+                                       nullptr, &computePipeline_),
+              "vkCreateComputePipelines");
+
+        vkDestroyShaderModule(device_, compModule, nullptr);
+        std::cout << "Compute pipeline created (particle.comp: " << kParticleWorkgroupSize
+                  << " invocations/workgroup, " << kParticleWorkgroups
+                  << " workgroups/frame, " << sizeof(ComputePushConstants)
+                  << "-byte push constants, same graphics+compute queue family).\n";
+    }
+
     // Step 7 (continued): one framebuffer per swapchain image.
     void createFramebuffers() {
         swapchainFramebuffers_.resize(swapchainImageViews_.size());
@@ -1370,7 +1596,8 @@ private:
 
     // ---------------------------------------------------------------- buffer helpers
 
-    uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const {
+    std::optional<uint32_t> tryFindMemoryType(uint32_t typeFilter,
+                                              VkMemoryPropertyFlags properties) const {
         VkPhysicalDeviceMemoryProperties memoryProperties{};
         vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memoryProperties);
 
@@ -1380,7 +1607,15 @@ private:
                 return i;
             }
         }
-        throw std::runtime_error("Failed to find a suitable memory type");
+        return std::nullopt;
+    }
+
+    uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const {
+        const std::optional<uint32_t> index = tryFindMemoryType(typeFilter, properties);
+        if (!index.has_value()) {
+            throw std::runtime_error("Failed to find a suitable memory type");
+        }
+        return *index;
     }
 
     void createBuffer(VkDeviceSize size, VkBufferUsageFlags usage,
@@ -1719,6 +1954,165 @@ private:
         std::cout << "Texture sampler created (linear, clamp-to-edge, shared by all textures).\n";
     }
 
+    // ---------------------------------------------------------------- compute particles (SSBO + timing)
+
+    // Step 5: allocate the particle SSBO as HOST_VISIBLE | DEVICE_LOCAL (ReBAR on
+    // the RX 7600) and upload the initial CPU particle set through a mapped pointer.
+    // The compute shader owns the buffer content afterwards.
+    void createParticleBuffer() {
+        const VkDeviceSize size = sizeof(Particle) * kParticleCount;
+
+        VkBufferCreateInfo bufferInfo{};
+        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bufferInfo.size = size;
+        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        check(vkCreateBuffer(device_, &bufferInfo, nullptr, &particleBuffer_),
+              "vkCreateBuffer");
+
+        VkMemoryRequirements requirements{};
+        vkGetBufferMemoryRequirements(device_, particleBuffer_, &requirements);
+
+        // Preferred: DEVICE_LOCAL + HOST_VISIBLE (+ COHERENT) so the particles live in
+        // VRAM and the CPU can still upload the initial set directly. Fall back to
+        // plain host-visible memory on devices without such a memory type.
+        VkMemoryPropertyFlags memoryFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        std::optional<uint32_t> memoryType =
+            tryFindMemoryType(requirements.memoryTypeBits, memoryFlags);
+        if (!memoryType.has_value()) {
+            memoryFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            memoryType = tryFindMemoryType(requirements.memoryTypeBits, memoryFlags);
+        }
+        if (!memoryType.has_value()) {
+            throw std::runtime_error("No HOST_VISIBLE memory type for the particle SSBO");
+        }
+
+        VkMemoryAllocateInfo allocInfo{};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.allocationSize = requirements.size;
+        allocInfo.memoryTypeIndex = *memoryType;
+        check(vkAllocateMemory(device_, &allocInfo, nullptr, &particleBufferMemory_),
+              "vkAllocateMemory");
+        check(vkBindBufferMemory(device_, particleBuffer_, particleBufferMemory_, 0),
+              "vkBindBufferMemory");
+
+        // Deterministic initial particle set (same seed -> same picture every run).
+        const ViewBounds bounds = viewBounds();
+        std::mt19937 rng(0x5EED2026u);
+        std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+
+        std::vector<Particle> initial(kParticleCount);
+        uint32_t plasmaCount = 0;
+        uint32_t emberCount = 0;
+        for (uint32_t i = 0; i < kParticleCount; ++i) {
+            Particle p{};
+            p.type = (i % 5 < 3) ? 0.0f : 1.0f;  // 60% plasma (attracted), 40% embers
+            if (p.type < 0.5f) {
+                ++plasmaCount;
+            } else {
+                ++emberCount;
+            }
+            p.seed = unit(rng);
+            p.size = (p.type < 0.5f) ? 0.0055f + 0.0050f * unit(rng)
+                                     : 0.0065f + 0.0065f * unit(rng);
+            p.pos = {(unit(rng) * 2.0f - 1.0f) * bounds.halfWidth * 0.93f,
+                     (unit(rng) * 2.0f - 1.0f) * bounds.halfHeight * 0.93f};
+            const float maxLife = (p.type < 0.5f) ? 5.5f : 7.0f;
+            p.life = 0.4f + (maxLife - 0.4f) * unit(rng);
+            const float angle = unit(rng) * 2.0f * kPi;
+            const float speed = (p.type < 0.5f) ? 0.15f + 0.35f * unit(rng)
+                                                : 0.04f + 0.14f * unit(rng);
+            p.vel = {std::cos(angle) * speed, std::sin(angle) * speed};
+            initial[i] = p;
+        }
+
+        // Initial upload: map the SSBO, copy the CPU particles once, then unmap.
+        void* mapped = nullptr;
+        check(vkMapMemory(device_, particleBufferMemory_, 0, size, 0, &mapped),
+              "vkMapMemory");
+        std::memcpy(mapped, initial.data(), static_cast<size_t>(size));
+        vkUnmapMemory(device_, particleBufferMemory_);
+
+        const bool deviceLocal = (memoryFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+        std::cout << "Particle SSBO created: " << kParticleCount << " particles x "
+                  << sizeof(Particle) << " bytes = " << size << " bytes (" << plasmaCount
+                  << " plasma + " << emberCount << " embers), memory = HOST_VISIBLE | "
+                  << "HOST_COHERENT" << (deviceLocal ? " | DEVICE_LOCAL" : " (fallback: no DEVICE_LOCAL type)")
+                  << "; initial upload " << size << " bytes via vkMapMemory.\n";
+    }
+
+    // GPU timestamps for the compute dispatch: 2 timestamps per frame in flight
+    // (written at the start and at the end of the compute shader stage).
+    void createTimestampQueryPool() {
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(physicalDevice_, &properties);
+        timestampPeriodNs_ = static_cast<double>(properties.limits.timestampPeriod);
+
+        uint32_t familyCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &familyCount,
+                                                 families.data());
+        const uint32_t graphicsFamily = *queueFamilies_.graphics;
+        const uint32_t validBits =
+            graphicsFamily < families.size() ? families[graphicsFamily].timestampValidBits : 0;
+        if (validBits == 0 || timestampPeriodNs_ <= 0.0) {
+            std::cout << "Timestamp queries are not supported on the graphics queue; "
+                         "compute dispatch timing is disabled.\n";
+            return;
+        }
+
+        VkQueryPoolCreateInfo poolInfo{};
+        poolInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        poolInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        poolInfo.queryCount = static_cast<uint32_t>(kMaxFramesInFlight) * 2;
+        check(vkCreateQueryPool(device_, &poolInfo, nullptr, &timestampQueryPool_),
+              "vkCreateQueryPool");
+        std::cout << "Timestamp query pool created (" << kMaxFramesInFlight * 2
+                  << " queries, " << validBits << " valid bits, timestampPeriod = "
+                  << timestampPeriodNs_ << " ns/tick).\n";
+    }
+
+    // Reads the two timestamps written around the compute dispatch of the frame that
+    // previously used `slot` (its fence has just been waited on) and logs the time.
+    void collectParticleTiming(uint32_t slot) {
+        if (slotFrameNumber_[slot] == 0) {
+            return;
+        }
+        if (timestampQueryPool_ == VK_NULL_HANDLE) {
+            slotFrameNumber_[slot] = 0;
+            return;
+        }
+
+        uint64_t timestamps[2] = {0, 0};
+        const VkResult result = vkGetQueryPoolResults(
+            device_, timestampQueryPool_, slot * 2, 2, sizeof(timestamps), timestamps,
+            sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (result == VK_SUCCESS) {
+            const double ms = static_cast<double>(timestamps[1] - timestamps[0]) *
+                              timestampPeriodNs_ / 1'000'000.0;
+            if (dispatchSamples_ == 0) {
+                dispatchMsMin_ = ms;
+                dispatchMsMax_ = ms;
+            } else {
+                dispatchMsMin_ = std::min(dispatchMsMin_, ms);
+                dispatchMsMax_ = std::max(dispatchMsMax_, ms);
+            }
+            dispatchMsSum_ += ms;
+            ++dispatchSamples_;
+
+            std::cout << "[Particles] frame " << slotFrameNumber_[slot] << ": "
+                      << kParticleCount << " particles, " << kParticleWorkgroups << "x"
+                      << kParticleWorkgroupSize << " workgroups, compute dispatch = "
+                      << std::fixed << std::setprecision(3) << ms << " ms (GPU)"
+                      << std::defaultfloat << std::setprecision(6) << "\n";
+        }
+        slotFrameNumber_[slot] = 0;
+    }
+
     // ---------------------------------------------------------------- uniform buffers + descriptor sets
 
     void createUniformBuffers() {
@@ -1748,18 +2142,20 @@ private:
         const VkDescriptorPoolSize poolSizes[] = {
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampledSlots},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(kMaxFramesInFlight)},
         };
 
         VkDescriptorPoolCreateInfo poolInfo{};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        poolInfo.poolSizeCount = 2;
+        poolInfo.poolSizeCount = 3;
         poolInfo.pPoolSizes = poolSizes;
         poolInfo.maxSets = kMaxFramesInFlight;
 
         check(vkCreateDescriptorPool(device_, &poolInfo, nullptr, &descriptorPool_),
               "vkCreateDescriptorPool");
         std::cout << "Descriptor pool created (" << kMaxFramesInFlight << " sets, "
-                  << sampledSlots << " sampled-image slots).\n";
+                  << sampledSlots << " sampled-image slots, " << kMaxFramesInFlight
+                  << " storage-buffer slots).\n";
     }
 
     void createDescriptorSets() {
@@ -1786,13 +2182,22 @@ private:
             imageInfos[t].sampler = textureSampler_;
         }
 
+        // Binding 2: the single particle SSBO, shared by the compute shader (write)
+        // and the particle vertex shader (read). Same buffer for every frame in
+        // flight: access is ordered on the one graphics+compute queue by the
+        // barriers recorded in each command buffer.
+        VkDescriptorBufferInfo particleInfo{};
+        particleInfo.buffer = particleBuffer_;
+        particleInfo.offset = 0;
+        particleInfo.range = sizeof(Particle) * kParticleCount;
+
         for (int i = 0; i < kMaxFramesInFlight; ++i) {
             VkDescriptorBufferInfo bufferInfo{};
             bufferInfo.buffer = uniformBuffers_[i];
             bufferInfo.offset = 0;
             bufferInfo.range = sizeof(CameraUBO);
 
-            VkWriteDescriptorSet writes[2]{};
+            VkWriteDescriptorSet writes[3]{};
 
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = descriptorSets_[i];
@@ -1810,11 +2215,20 @@ private:
             writes[1].descriptorCount = static_cast<uint32_t>(imageInfos.size());
             writes[1].pImageInfo = imageInfos.data();
 
-            vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+            writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[2].dstSet = descriptorSets_[i];
+            writes[2].dstBinding = 2;
+            writes[2].dstArrayElement = 0;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[2].descriptorCount = 1;
+            writes[2].pBufferInfo = &particleInfo;
+
+            vkUpdateDescriptorSets(device_, 3, writes, 0, nullptr);
         }
         std::cout << "Descriptor sets written (UBO + " << textures_.size() << "/"
-                  << kMaxTextures << " bindless texture slots per set, "
-                  << (kMaxTextures - textures_.size()) << " left unbound).\n";
+                  << kMaxTextures << " bindless texture slots + particle SSBO ("
+                  << particleInfo.range << " bytes) per set, "
+                  << (kMaxTextures - textures_.size()) << " texture slots left unbound).\n";
     }
 
     // Step 9: one command buffer per frame in flight.
@@ -2002,6 +2416,62 @@ private:
         check(vkBeginCommandBuffer(commandBuffer, &beginInfo),
               "vkBeginCommandBuffer");
 
+        // ---- Compute pass: simulate every particle in the SSBO -------------------
+        // Runs on the same queue/family as graphics, before the render pass.
+        ComputePushConstants computePush{};
+        const Entity& player = entities_[0];
+        computePush.player = {player.pos.x, player.pos.y, lastDeltaTime_, simulationTime_};
+        const ViewBounds bounds = viewBounds();
+        computePush.bounds = {bounds.halfWidth, bounds.halfHeight, 0.0f, 0.0f};
+        for (uint32_t e = 0; e < kMaxAttackSources; ++e) {
+            const Entity& enemy = entities_[1 + e];
+            if (enemy.kind == EntityKind::Enemy && enemy.state == EnemyState::Attack) {
+                // Pulse in sync with the Attack scale pulse (sin(stateTime * 18)).
+                const float pulse = 0.55f + 0.45f * std::sin(enemy.stateTime * 18.0f);
+                computePush.attacks[e] = {enemy.pos.x, enemy.pos.y, 1.0f, pulse};
+            }
+        }
+
+        // WAR barrier: the previous frame's particle vertex shader must finish
+        // reading the SSBO before this frame's compute shader overwrites it.
+        VkMemoryBarrier particleWarBarrier{};
+        particleWarBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        particleWarBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        particleWarBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &particleWarBarrier, 0, nullptr, 0, nullptr);
+
+        // GPU timestamps around the dispatch (read back two frames later, once the
+        // fence of this frame slot has been signaled).
+        if (timestampQueryPool_ != VK_NULL_HANDLE) {
+            vkCmdResetQueryPool(commandBuffer, timestampQueryPool_, frameIndex * 2, 2);
+            vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                timestampQueryPool_, frameIndex * 2);
+        }
+
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, computePipeline_);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                computePipelineLayout_, 0, 1,
+                                &descriptorSets_[frameIndex], 0, nullptr);
+        vkCmdPushConstants(commandBuffer, computePipelineLayout_,
+                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePush), &computePush);
+        vkCmdDispatch(commandBuffer, kParticleWorkgroups, 1, 1);
+
+        if (timestampQueryPool_ != VK_NULL_HANDLE) {
+            vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                timestampQueryPool_, frameIndex * 2 + 1);
+        }
+
+        // RAW barrier: compute shader SSBO writes -> particle vertex shader SSBO reads.
+        VkMemoryBarrier particleBarrier{};
+        particleBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        particleBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        particleBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, 0, 1,
+                             &particleBarrier, 0, nullptr, 0, nullptr);
+
         VkRenderPassBeginInfo renderPassInfo{};
         renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         renderPassInfo.renderPass = renderPass_;
@@ -2053,6 +2523,15 @@ private:
             vkCmdDrawIndexed(commandBuffer,
                              static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
         }
+
+        // Particles: one instanced draw = 4 quad vertices x 16384 instances.
+        // particle.vert reads the particle SSBO (set 0, binding 2) with gl_InstanceIndex.
+        vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          particlePipeline_);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                particlePipelineLayout_, 0, 1,
+                                &descriptorSets_[frameIndex], 0, nullptr);
+        vkCmdDraw(commandBuffer, 4, kParticleCount, 0, 0);
         vkCmdEndRenderPass(commandBuffer);
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
@@ -2064,6 +2543,10 @@ private:
         check(vkWaitForFences(device_, 1, &inFlightFences_[currentFrame_], VK_TRUE,
                               UINT64_MAX),
               "vkWaitForFences");
+
+        // The frame that previously used this slot has finished on the GPU: read and
+        // log the compute dispatch time it recorded (slot is now free for reuse).
+        collectParticleTiming(currentFrame_);
 
         // The previous frame using this UBO slot has finished, so it is safe to overwrite it.
         // The camera (view * projection) is updated once per frame for all sprites.
@@ -2086,6 +2569,7 @@ private:
         check(vkResetCommandBuffer(commandBuffers_[currentFrame_], 0),
               "vkResetCommandBuffer");
 
+        slotFrameNumber_[currentFrame_] = ++framesSubmitted_;
         recordCommandBuffer(commandBuffers_[currentFrame_], imageIndex, currentFrame_);
 
         const VkSemaphore waitSemaphores[] = {
@@ -2159,6 +2643,7 @@ private:
         createImageViews();
         createRenderPass();
         createGraphicsPipeline();
+        createParticlePipeline();  // particle pipeline is tied to renderPass_
         createFramebuffers();
         createRenderFinishedSemaphores();
 
@@ -2181,8 +2666,12 @@ private:
         std::cout << "  textures (bindless slots): [0] player.png=player, "
                      "[1] enemy_idle.png=Idle/Patrol, [2] enemy_chase.png=Chase/Attack, "
                      "[3] obstacle.png=object\n";
+        std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
+                     "(set 0 binding 2), compute updates them every frame, one instanced "
+                     "draw renders them.\n";
 
         double previousTime = glfwGetTime();
+        const double loopStart = previousTime;
         uint64_t renderedFrames = 0;
 
         while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
@@ -2192,6 +2681,10 @@ private:
             const float dt = std::clamp(
                 static_cast<float>(now - previousTime), 0.0f, kMaxDeltaTime);
             previousTime = now;
+
+            // Simulation inputs for this frame's compute dispatch.
+            lastDeltaTime_ = dt;
+            simulationTime_ += dt;
 
             updateGame(dt);
             render();
@@ -2205,6 +2698,28 @@ private:
             }
         }
         check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle");
+
+        // All GPU work is idle now: read back the last in-flight timestamp pairs.
+        for (uint32_t slot = 0; slot < static_cast<uint32_t>(kMaxFramesInFlight); ++slot) {
+            collectParticleTiming(slot);
+        }
+        const double elapsed = glfwGetTime() - loopStart;
+        if (renderedFrames > 0 && elapsed > 0.0) {
+            std::cout << "Particle summary: " << kParticleCount << " particles, "
+                      << framesSubmitted_ << " frames, " << dispatchSamples_
+                      << " GPU timer samples";
+            if (dispatchSamples_ > 0) {
+                std::cout << ", compute dispatch avg " << std::fixed
+                          << std::setprecision(3)
+                          << (dispatchMsSum_ / static_cast<double>(dispatchSamples_))
+                          << " ms (min " << dispatchMsMin_ << " ms, max " << dispatchMsMax_
+                          << " ms)";
+            }
+            std::cout << "; wall " << std::fixed << std::setprecision(3) << elapsed
+                      << " s = " << std::setprecision(1)
+                      << (static_cast<double>(renderedFrames) / elapsed) << " FPS."
+                      << std::defaultfloat << std::setprecision(6) << "\n";
+        }
     }
 
     // ---------------------------------------------------------------- cleanup
@@ -2225,6 +2740,14 @@ private:
         if (pipelineLayout_ != VK_NULL_HANDLE) {
             vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
             pipelineLayout_ = VK_NULL_HANDLE;
+        }
+        if (particlePipeline_ != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, particlePipeline_, nullptr);
+            particlePipeline_ = VK_NULL_HANDLE;
+        }
+        if (particlePipelineLayout_ != VK_NULL_HANDLE) {
+            vkDestroyPipelineLayout(device_, particlePipelineLayout_, nullptr);
+            particlePipelineLayout_ = VK_NULL_HANDLE;
         }
         if (renderPass_ != VK_NULL_HANDLE) {
             vkDestroyRenderPass(device_, renderPass_, nullptr);
@@ -2319,6 +2842,28 @@ private:
             vertexBufferMemory_ = VK_NULL_HANDLE;
             indexBuffer_ = VK_NULL_HANDLE;
             indexBufferMemory_ = VK_NULL_HANDLE;
+
+            // Compute particles: compute pipeline objects, GPU timer pool, SSBO.
+            if (computePipeline_ != VK_NULL_HANDLE) {
+                vkDestroyPipeline(device_, computePipeline_, nullptr);
+                computePipeline_ = VK_NULL_HANDLE;
+            }
+            if (computePipelineLayout_ != VK_NULL_HANDLE) {
+                vkDestroyPipelineLayout(device_, computePipelineLayout_, nullptr);
+                computePipelineLayout_ = VK_NULL_HANDLE;
+            }
+            if (timestampQueryPool_ != VK_NULL_HANDLE) {
+                vkDestroyQueryPool(device_, timestampQueryPool_, nullptr);
+                timestampQueryPool_ = VK_NULL_HANDLE;
+            }
+            if (particleBuffer_ != VK_NULL_HANDLE) {
+                vkDestroyBuffer(device_, particleBuffer_, nullptr);
+                particleBuffer_ = VK_NULL_HANDLE;
+            }
+            if (particleBufferMemory_ != VK_NULL_HANDLE) {
+                vkFreeMemory(device_, particleBufferMemory_, nullptr);
+                particleBufferMemory_ = VK_NULL_HANDLE;
+            }
         }
 
         cleanupSwapchain();
@@ -2383,7 +2928,25 @@ private:
     VkDescriptorSetLayout descriptorSetLayout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     VkPipeline graphicsPipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout particlePipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline particlePipeline_ = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> swapchainFramebuffers_;
+
+    // Compute particle simulation: standalone compute pipeline, particle SSBO, GPU timer.
+    VkPipelineLayout computePipelineLayout_ = VK_NULL_HANDLE;
+    VkPipeline computePipeline_ = VK_NULL_HANDLE;
+    VkBuffer particleBuffer_ = VK_NULL_HANDLE;
+    VkDeviceMemory particleBufferMemory_ = VK_NULL_HANDLE;
+    VkQueryPool timestampQueryPool_ = VK_NULL_HANDLE;
+    double timestampPeriodNs_ = 1.0;
+    std::array<uint64_t, kMaxFramesInFlight> slotFrameNumber_{};
+    uint64_t framesSubmitted_ = 0;
+    double dispatchMsSum_ = 0.0;
+    double dispatchMsMin_ = 0.0;
+    double dispatchMsMax_ = 0.0;
+    uint64_t dispatchSamples_ = 0;
+    float lastDeltaTime_ = 0.0f;
+    float simulationTime_ = 0.0f;
 
     VkCommandPool commandPool_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> commandBuffers_;
