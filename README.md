@@ -101,6 +101,7 @@ vulkan_and_game/
 ├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (16 shader), copy shader/texture
 ├── build.bat               # configure + build bằng MSYS2
 ├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
+├── .gitignore              # build/, out/, .vs/, *.user, *.exe, vk_probe_*
 ├── shaders/
 │   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO (viewProj + light) + push constant; xuất world pos cho ray query
 │   ├── sprite.frag         # sample textures[textureIndex] (bindless), tint FSM, ray query 1 tia/pixel tới đèn (bóng + chiếu sáng 2D)
@@ -243,19 +244,19 @@ cmake --build build
 
 | Cờ | Tham số | Mặc định | Tác dụng |
 |---|---|---|---|
-| `--frames N` | số frame | chạy liên tục | Chạy N frame rồi tự thoát (smoke test, đo đạc) |
+| `--frames N` | số frame | 0 (chạy liên tục) | Chạy N frame rồi tự thoát (smoke test, đo đạc); 0 = chạy tới khi đóng cửa sổ |
 | `--fsm` | — | MLP bật | Tắt MLP, dùng FSM C++ thuần cho quyết định của enemy |
 | `--legacy-particles` | — | task + mesh | Vẽ particle bằng `particle.vert` instanced thay vì mesh shader (A/B, fallback) |
 | `--no-vsync` | — | FIFO | Tắt vsync, dùng MAILBOX (ưu tiên) hoặc IMMEDIATE |
 | `--tlas-rebuild` | — | UPDATE | Ép TLAS full rebuild mỗi frame để so sánh BUILD vs UPDATE |
 | `--rt-samples N` | 1 / 2 / 4 / 8 | 4 | Số tia bóng mỗi pixel RT (1 = baseline A/B) |
 | `--reflections` | — | tắt | Bật phản chiếu RT trên sàn `z = 0` |
-| `--entity-count K` | bội số 64 | 4096 | Số decorative entity GPU-driven |
-| `--particle-count P` | bội số 64 | 16384 | Số particle mô phỏng bằng compute |
-| `--rt-entity-lod K` | uint | 512 | Số decorative entity tối đa được full RT (0 = tất cả) |
-| `--rt-lod-threshold F` | float (px²) | 0 | Ngưỡng screen-area để full RT (0 = theo số lượng) |
-| `--rt-decimation N` | 1 / 2 / 4 / 8 / 16 | 1 | Pixel decimation cho RT của decorative entity |
-| `--descriptor-buffer` | — | tắt | Bật `VK_EXT_descriptor_buffer` (extension + feature; usage deferred) |
+| `--entity-count K` | bội số 64, ≤ 262144 | 4096 | Số decorative entity GPU-driven |
+| `--particle-count P` | bội số 64, ≤ 1048576 | 16384 | Số particle mô phỏng bằng compute |
+| `--rt-entity-lod K` | 0..262144 | 512 | Số decorative entity tối đa được full RT (0 = tất cả) |
+| `--rt-lod-threshold F` | float ≥ 0 (px²) | 0 | Ngưỡng screen-area để full RT (0 = theo số lượng) |
+| `--rt-decimation N` | lũy thừa 2, 1..16 | 1 | Pixel decimation cho RT của decorative entity |
+| `--descriptor-buffer` | — | tắt | (experimental) Bật `VK_EXT_descriptor_buffer` (extension + feature; usage deferred) |
 | `--help`, `-h` | — | — | In các tuỳ chọn |
 
 ---
