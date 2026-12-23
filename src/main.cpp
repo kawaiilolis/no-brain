@@ -1053,7 +1053,9 @@ public:
                        bool noVsync, bool tlasRebuild, uint32_t rtSamples,
                        bool reflections, uint32_t entityCount, uint32_t particleCount,
                        uint32_t rtEntityLod, float rtLodThreshold, uint32_t rtDecimation,
-                       uint32_t reflectionDecimation, bool useDescriptorBuffer)
+                       uint32_t reflectionDecimation, bool useDescriptorBuffer,
+                       int playerHp, int enemyHp, float invulnTime, float respawnTime,
+                       float fireCooldown, float bulletSpeed, float bulletLife, float surviveTime)
         : rtSamples_(rtSamples),
           reflections_(reflections),
           entityCount_(entityCount),
@@ -1076,7 +1078,19 @@ public:
           forceLegacyParticles_(forceLegacyParticles),
           noVsync_(noVsync),
           tlasRebuild_(tlasRebuild),
-          useDescriptorBuffer_(useDescriptorBuffer) {}
+          useDescriptorBuffer_(useDescriptorBuffer),
+          // Step 16: gameplay parameters
+          playerHp_(playerHp),
+          enemyHp_(enemyHp),
+          invulnTime_(invulnTime),
+          respawnTime_(respawnTime),
+          fireCooldown_(fireCooldown),
+          bulletSpeed_(bulletSpeed),
+          bulletLife_(bulletLife),
+          surviveTime_(surviveTime),
+          fireCooldownTimer_(0.0f),
+          gameTime_(0.0f),
+          gameState_(game::GameState::Playing) {}
 
     void run() {
         try {
@@ -5165,6 +5179,17 @@ private:
             glfwSetWindowShouldClose(window_, GLFW_TRUE);
         }
 
+        // Step 16: Game state handling - if Won/Lost, freeze gameplay but allow ESC to quit
+        if (gameState_ != game::GameState::Playing) {
+            return;
+        }
+
+        // Track game time for win condition
+        gameTime_ += dt;
+
+        // Update player invulnerability
+        game::updatePlayerInvuln(entities_[0], dt);
+
         float dirX = 0.0f;
         float dirY = 0.0f;
 
@@ -5191,6 +5216,8 @@ private:
         if (length > 0.0f) {
             dirX /= length;
             dirY /= length;
+            // Store last input direction for bullet firing
+            player.lastInputDir = {dirX, dirY};
             player.pos.x += dirX * kPlayerSpeed * dt;
             player.pos.y += dirY * kPlayerSpeed * dt;
         }
@@ -5198,6 +5225,21 @@ private:
         const ViewBounds bounds = viewBounds();
         keepInsideView(player, bounds, false, false);
         playerMoving_ = length > 0.0f;
+
+        // Step 16: Fire bullet on Space key
+        if (glfwGetKey(window_, GLFW_KEY_SPACE) == GLFW_PRESS) {
+            fireCooldownTimer_ -= dt;
+            if (fireCooldownTimer_ <= 0.0f) {
+                if (game::tryFireBullet(bullets_.data(), kMaxBullets, player, fireCooldown_, bulletSpeed_, bulletLife_)) {
+                    fireCooldownTimer_ = fireCooldown_;
+                }
+            }
+        } else {
+            fireCooldownTimer_ = std::max(0.0f, fireCooldownTimer_ - dt);
+        }
+
+        // Step 16: Update bullets
+        game::updateBullets(bullets_.data(), kMaxBullets, bounds, dt);
 
         // Enemy MLP (step 7): if a GPU batch arrived since the last frame, apply
         // its argmax states now (with FSM fallback for invalid/uncertain rows).
@@ -5211,6 +5253,12 @@ private:
             Entity& entity = entities_[i];
 
             if (entity.kind == EntityKind::Enemy) {
+                // Initialize HP on first frame if not set
+                if (entity.maxHp == 0) {
+                    entity.maxHp = enemyHp_;
+                    entity.hp = enemyHp_;
+                }
+
                 if (mlpEnabled_) {
                     updateEnemyBehavior(entity, player.pos, bounds, dt);
                 } else {
@@ -5225,23 +5273,35 @@ private:
                                   << " (dist=" << distance(entity.pos, player.pos) << ")\n";
                     }
                 }
-
-                // AABB collision between the player and this enemy. Log only when an
-                // overlap starts, otherwise it would spam every frame while touching.
-                const AABB enemyBox = makeAABB(entity.pos, entity.baseScale);
-                if (overlaps(playerBox, enemyBox)) {
-                    if (!entity.collidingWithPlayer) {
-                        std::cout << "Hit: player-enemy[" << i << "]\n";
-                        entity.collidingWithPlayer = true;
-                    }
-                } else {
-                    entity.collidingWithPlayer = false;
-                }
             } else {
                 // Static object: only spins in place.
                 entity.rot += entity.rotSpeed * dt;
                 keepInsideView(entity, bounds, true, false);
             }
+        }
+
+        // Step 16: Update bullets and process collisions
+        game::updateBullets(bullets_.data(), kMaxBullets, bounds, dt);
+        game::processBulletCollisions(bullets_.data(), kMaxBullets, entities_.data(), entities_.size());
+
+        // Step 16: Process enemy respawn
+        game::updateEnemyRespawn(entities_.data(), entities_.size(), dt, respawnTime_);
+
+        // Step 16: Process enemy-player damage (only Attack state enemies)
+        game::processEnemyPlayerDamage(entities_[0], entities_.data(), entities_.size(), dt);
+
+        // Step 16: Check win/lose conditions
+        gameState_ = game::checkWinLose(entities_[0], surviveTime_, gameTime_);
+        if (gameState_ == game::GameState::Won) {
+            std::cout << "[Game] WON - Survived " << surviveTime_ << " seconds!\n";
+        } else if (gameState_ == game::GameState::Lost) {
+            std::cout << "[Game] LOST - Player HP reached 0\n";
+        }
+
+        // Log survive progress every 10 seconds
+        if (gameState_ == game::GameState::Playing && static_cast<int>(gameTime_) % 10 == 0 && 
+            static_cast<int>(gameTime_ - dt) % 10 != 0) {
+            std::cout << "[Game] Survived " << static_cast<int>(gameTime_) << " / " << surviveTime_ << " seconds\n";
         }
     }
 
@@ -5280,6 +5340,13 @@ private:
             multiply(translationMatrix(entity.pos.x, entity.pos.y, 0.0f),
                      rotationZMatrix(entity.rot)),
             scaleMatrix(entity.scale));
+    }
+
+    // Step 16: bullet model matrix (no rotation, small scale)
+    static Mat4 bulletModelMatrix(const game::Bullet& bullet) {
+        return multiply(
+            translationMatrix(bullet.pos.x, bullet.pos.y, 0.0f),
+            scaleMatrix(0.12f));  // bullet scale
     }
 
     // ---------------------------------------------------------------- recording + drawing
@@ -5422,6 +5489,23 @@ private:
             } else {
                 vkCmdDraw(commandBuffer, 4, particleCount_, 0, 0);
             }
+        }
+
+        // Step 16: Render bullets (uses the same sprite pipeline)
+        for (uint32_t b = 0; b < kMaxBullets; ++b) {
+            const game::Bullet& bullet = bullets_[b];
+            if (!bullet.active) continue;
+            
+            PushConstants push{};
+            push.model = bulletModelMatrix(bullet);
+            // Bullet tint: bright yellow
+            push.tint = {1.0f, 1.0f, 0.2f, 1.0f};
+            // Use texture slot 0 (player texture) with yellow tint
+            push.textureIndex = 0;
+            vkCmdPushConstants(commandBuffer, pipelineLayout_,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
+            vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
         }
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer(secondary)");
@@ -6996,6 +7080,25 @@ private:
     bool noVsync_ = false;        // --no-vsync: use MAILBOX/IMMEDIATE present mode
     bool tlasRebuild_ = false;    // --tlas-rebuild: force full rebuild every frame
     bool useDescriptorBuffer_ = false;  // --descriptor-buffer: experimental VK_EXT_descriptor_buffer
+
+    // Step 16: gameplay parameters
+    int playerHp_ = 3;
+    int enemyHp_ = 3;
+    float invulnTime_ = 1.0f;
+    float respawnTime_ = 3.0f;
+    float fireCooldown_ = 0.25f;
+    float bulletSpeed_ = 4.0f;
+    float bulletLife_ = 2.0f;
+    float surviveTime_ = 60.0f;
+
+    // Step 16: runtime gameplay state
+    float fireCooldownTimer_ = 0.0f;
+    float gameTime_ = 0.0f;
+    game::GameState gameState_ = game::GameState::Playing;
+
+    // Step 16: bullet pool
+    static constexpr uint32_t kMaxBullets = 32;
+    std::array<game::Bullet, kMaxBullets> bullets_{};
     TlasUpdateMode tlasMode_ = kDefaultTlasMode;  // TLAS update mode chosen this frame
     uint32_t lastTlasInstanceCount_ = 0;          // previous frame's TLAS instance count
     TlasUpdateMode lastLoggedTlasMode_ = TlasUpdateMode::Update;
@@ -7033,6 +7136,16 @@ int main(int argc, char** argv) {
     uint32_t rtDecimation = kDefaultRtDecimation;
     uint32_t reflectionDecimation = kDefaultReflectionDecimation;  // Step 15: floor reflection decimation
     bool useDescriptorBuffer = false;  // Step 13b: experimental descriptor buffer
+
+    // Step 16: gameplay parameters
+    int playerHp = 3;              // --player-hp
+    int enemyHp = 3;               // --enemy-hp
+    float invulnTime = 1.0f;       // --invuln-time
+    float respawnTime = 3.0f;      // --respawn-time
+    float fireCooldown = 0.25f;    // --fire-cooldown
+    float bulletSpeed = 4.0f;      // --bullet-speed
+    float bulletLife = 2.0f;       // --bullet-life
+    float surviveTime = 60.0f;     // --survive-time
 
     auto parseUnsigned = [](const char* text, uint32_t& out) -> bool {
         if (text == nullptr || *text == '\0' || *text == '-') {
@@ -7114,6 +7227,74 @@ int main(int argc, char** argv) {
         } else if (argument == "--descriptor-buffer") {
             // Step 13b: experimental descriptor buffer for UBO+TLAS
             useDescriptorBuffer = true;
+        } else if (argument == "--player-hp" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value == 0 || value > 10) {
+                std::cerr << "--player-hp expects 1..10\n";
+                return EXIT_FAILURE;
+            }
+            playerHp = static_cast<int>(value);
+        } else if (argument == "--enemy-hp" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value == 0 || value > 10) {
+                std::cerr << "--enemy-hp expects 1..10\n";
+                return EXIT_FAILURE;
+            }
+            enemyHp = static_cast<int>(value);
+        } else if (argument == "--invuln-time" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 0.0f || value > 5.0f) {
+                std::cerr << "--invuln-time expects 0..5 seconds\n";
+                return EXIT_FAILURE;
+            }
+            invulnTime = value;
+        } else if (argument == "--respawn-time" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 0.0f || value > 10.0f) {
+                std::cerr << "--respawn-time expects 0..10 seconds\n";
+                return EXIT_FAILURE;
+            }
+            respawnTime = value;
+        } else if (argument == "--fire-cooldown" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 0.05f || value > 2.0f) {
+                std::cerr << "--fire-cooldown expects 0.05..2.0 seconds\n";
+                return EXIT_FAILURE;
+            }
+            fireCooldown = value;
+        } else if (argument == "--bullet-speed" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 0.5f || value > 20.0f) {
+                std::cerr << "--bullet-speed expects 0.5..20.0 units/s\n";
+                return EXIT_FAILURE;
+            }
+            bulletSpeed = value;
+        } else if (argument == "--bullet-life" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 0.1f || value > 10.0f) {
+                std::cerr << "--bullet-life expects 0.1..10.0 seconds\n";
+                return EXIT_FAILURE;
+            }
+            bulletLife = value;
+        } else if (argument == "--survive-time" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 1.0f || value > 300.0f) {
+                std::cerr << "--survive-time expects 1..300 seconds\n";
+                return EXIT_FAILURE;
+            }
+            surviveTime = value;
         } else if (argument == "--particle-count" && i + 1 < argc) {
             uint32_t value = 0;
             if (!parseUnsigned(argv[++i], value) || value == 0 ||
@@ -7165,7 +7346,9 @@ int main(int argc, char** argv) {
     try {
         VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild,
                       rtSamples, reflections, entityCount, particleCount,
-                      rtEntityLod, rtLodThreshold, rtDecimation, reflectionDecimation, useDescriptorBuffer);
+                      rtEntityLod, rtLodThreshold, rtDecimation, reflectionDecimation, useDescriptorBuffer,
+                      playerHp, enemyHp, invulnTime, respawnTime,
+                      fireCooldown, bulletSpeed, bulletLife, surviveTime);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";

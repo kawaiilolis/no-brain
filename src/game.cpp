@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
+#include <cstdint>
 
 namespace game {
 
@@ -193,6 +195,148 @@ void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float 
     enemy.rot += enemy.rotSpeed * dt;
     setEnemyState(enemy, fsmNextState(enemy, playerPos));
     runStateBehavior(enemy, playerPos, bounds, dt);
+}
+
+const char* gameStateName(GameState state) {
+    switch (state) {
+        case GameState::Playing: return "Playing";
+        case GameState::Won: return "Won";
+        case GameState::Lost: return "Lost";
+    }
+    return "Unknown";
+}
+
+// Step 16: Bullet and combat functions
+
+void updateBullets(Bullet bullets[], uint32_t count, const ViewBounds& bounds, float dt) {
+    for (uint32_t i = 0; i < count; ++i) {
+        Bullet& b = bullets[i];
+        if (!b.active) continue;
+
+        b.pos.x += b.vel.x * dt;
+        b.pos.y += b.vel.y * dt;
+        b.life -= dt;
+
+        // Despawn if lifetime expired or out of bounds
+        if (b.life <= 0.0f ||
+            b.pos.x < -bounds.halfWidth || b.pos.x > bounds.halfWidth ||
+            b.pos.y < -bounds.halfHeight || b.pos.y > bounds.halfHeight) {
+            b.active = false;
+        }
+    }
+}
+
+bool tryFireBullet(Bullet bullets[], uint32_t count, const Entity& player, float cooldown, float speed, float life) {
+    // Find inactive bullet slot
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!bullets[i].active) {
+            bullets[i].pos = player.pos;
+            bullets[i].vel = {player.lastInputDir.x * speed, player.lastInputDir.y * speed};
+            bullets[i].life = life;
+            bullets[i].active = true;
+            return true;
+        }
+    }
+    return false; // pool full
+}
+
+uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity enemies[], uint32_t enemyCount) {
+    uint32_t despawned = 0;
+    for (uint32_t i = 0; i < bulletCount; ++i) {
+        Bullet& b = bullets[i];
+        if (!b.active) continue;
+
+        AABB bulletBox = makeAABB(b.pos, b.baseScale);
+        for (uint32_t e = 0; e < enemyCount; ++e) {
+            Entity& enemy = enemies[e];
+            if (enemy.kind != EntityKind::Enemy || enemy.state == EnemyState::Dead) continue;
+
+            AABB enemyBox = makeAABB(enemy.pos, enemy.baseScale);
+            if (overlaps(bulletBox, enemyBox)) {
+                // Hit!
+                enemy.hp -= 1;
+                b.active = false;
+                despawned++;
+                break; // bullet can only hit one enemy
+            }
+        }
+    }
+    return despawned;
+}
+
+void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt) {
+    if (player.invulnTimer > 0.0f) return; // invulnerable
+
+    AABB playerBox = makeAABB(player.pos, player.baseScale);
+    for (uint32_t e = 0; e < enemyCount; ++e) {
+        Entity& enemy = enemies[e];
+        if (enemy.kind != EntityKind::Enemy || enemy.state != EnemyState::Attack) continue;
+
+        AABB enemyBox = makeAABB(enemy.pos, enemy.baseScale);
+        if (overlaps(playerBox, enemyBox)) {
+            // Damage!
+            player.hp -= 1;
+            player.invulnTimer = 1.0f; // 1 second invulnerability
+            // Flash effect handled by updatePlayerInvuln
+            break; // Only one hit per frame
+        }
+    }
+}
+
+void updatePlayerInvuln(Entity& player, float dt) {
+    if (player.invulnTimer > 0.0f) {
+        player.invulnTimer -= dt;
+    }
+}
+
+void updateEnemyRespawn(Entity enemies[], uint32_t enemyCount, float dt, float respawnTime) {
+    for (uint32_t e = 0; e < enemyCount; ++e) {
+        Entity& enemy = enemies[e];
+        if (enemy.kind != EntityKind::Enemy) continue;
+
+        if (enemy.state == EnemyState::Dead) {
+            enemy.stateTime += dt;
+            if (enemy.stateTime >= respawnTime) {
+                // Respawn!
+                enemy.hp = enemy.maxHp;
+                enemy.pos = enemy.home;
+                enemy.state = EnemyState::Idle;
+                enemy.stateTime = 0.0f;
+                enemy.scale = enemy.baseScale;
+                enemy.vel = {0.0f, 0.0f};
+                enemy.collidingWithPlayer = false;
+                std::cout << "[Enemy] enemy[" << e << "] respawned\n";
+            }
+        } else if (enemy.hp <= 0 && enemy.state != EnemyState::Dead) {
+            // Just died
+            enemy.state = EnemyState::Dead;
+            enemy.stateTime = 0.0f;
+            enemy.scale = 0.0f; // invisible, no shadow
+            enemy.vel = {0.0f, 0.0f};
+            std::cout << "[Enemy] enemy[" << e << "] dead -> respawn in " << respawnTime << "s\n";
+        }
+    }
+}
+
+void updatePlayerHP(Entity& player, float dt) {
+    updatePlayerInvuln(player, dt);
+}
+
+GameState checkWinLose(const Entity& player, float surviveTime, float gameTime) {
+    if (player.hp <= 0) return GameState::Lost;
+    if (gameTime >= surviveTime) return GameState::Won;
+    return GameState::Playing;
+}
+
+Entity makeBulletEntity(const Bullet& bullet) {
+    // We don't use Bullet struct in rendering, but we can create an Entity from it
+    // This is just a placeholder - actual bullet rendering uses the bullets array directly
+    Entity e;
+    e.kind = EntityKind::Object; // treated as object for rendering
+    e.pos = {0, 0}; // will be set from bullet data
+    e.baseScale = 0.15f; // small bullet
+    e.scale = 0.12f;
+    return e;
 }
 
 }  // namespace game

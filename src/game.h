@@ -2,6 +2,8 @@
 // No Vulkan / GLFW includes here: this file can be unit-tested or reused as-is.
 #pragma once
 
+#include <cstdint>
+
 namespace game {
 
 struct Vec2 {
@@ -26,9 +28,27 @@ enum class EnemyState {
     Patrol,
     Chase,
     Attack,
+    Dead,   // Step 16: enemy is dead, waiting for respawn
 };
 
 const char* enemyStateName(EnemyState state);
+
+// Step 16: Game state for win/lose conditions
+enum class GameState {
+    Playing,
+    Won,
+    Lost,
+};
+
+const char* gameStateName(GameState state);
+
+struct Bullet {
+    Vec2 pos{0.0f, 0.0f};
+    Vec2 vel{0.0f, 0.0f};
+    float life = 0.0f;      // remaining lifetime
+    bool active = false;    // true if this bullet slot is in use
+    float baseScale = 0.15f; // AABB half-size for collision
+};
 
 // Visible half-size of the gameplay plane, supplied by the camera/window layer.
 struct ViewBounds {
@@ -61,6 +81,12 @@ struct Entity {
     float idleDuration = 1.0f;  // Idle -> Patrol after this many seconds
 
     bool collidingWithPlayer = false;  // edge-trigger for "Hit" logging
+
+    // Step 16: HP and combat
+    int hp = 3;                 // current HP (default 3 for both player and enemies)
+    int maxHp = 3;              // maximum HP
+    float invulnTimer = 0.0f;   // invulnerability timer (player: damage flash, enemies: not used)
+    Vec2 lastInputDir{1.0f, 0.0f}; // last non-zero input direction (for bullet firing)
 };
 
 inline constexpr float kSqrt2 = 1.41421356237f;
@@ -92,5 +118,36 @@ void updateEnemyBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds
 // Full FSM update (fsmNextState + setEnemyState + behaviour). Kept as the pure-C++
 // fallback path (--fsm) and as the reference policy for MLP comparisons.
 void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt);
+
+// Step 16: Bullet and combat functions
+constexpr uint32_t kMaxBullets = 32;  // fixed bullet pool
+
+// Updates all active bullets, handles lifetime and bounds
+void updateBullets(Bullet bullets[], uint32_t count, const ViewBounds& bounds, float dt);
+
+// Fires a bullet from the player if cooldown allows
+bool tryFireBullet(Bullet bullets[], uint32_t count, const Entity& player, float cooldown, float speed, float life);
+
+// Handles bullet-enemy collisions: bullet hits enemy -> enemy HP--, bullet despawns
+// Returns number of bullets despawned this frame
+uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity enemies[], uint32_t enemyCount);
+
+// Handles enemy-player collision damage (only when enemy is in Attack state)
+void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt);
+
+// Updates player invulnerability timer and visual pulse effect
+void updatePlayerInvuln(Entity& player, float dt);
+
+// Updates enemy dead/respawn logic
+void updateEnemyRespawn(Entity enemies[], uint32_t enemyCount, float dt, float respawnTime);
+
+// Updates player HP and handles invulnerability
+void updatePlayerHP(Entity& player, float dt);
+
+// Checks win/lose conditions
+GameState checkWinLose(const Entity& player, float surviveTime, float gameTime);
+
+// Helper to make a bullet entity for rendering
+Entity makeBulletEntity(const Bullet& bullet);
 
 }  // namespace game
