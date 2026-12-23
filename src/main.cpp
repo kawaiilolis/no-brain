@@ -102,8 +102,17 @@
 
 #include "stb_image.h"
 #include "game.h"
+#include "sub_allocator.h"  // Step 13a
 
 namespace {
+
+// Step 13a: define missing Vulkan function pointer type for memory budget.
+using PFN_vkGetPhysicalDeviceMemoryBudgetPropertiesEXT = void (VKAPI_PTR *)(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*);
+
+// Step 13a: global sub-allocator (avoids VulkanApp member changes).
+static step13::SubAllocator* g_subAlloc = nullptr;
+static bool g_memBudgetAvailable = false;
 
 using game::AABB;
 using game::distance;
@@ -193,6 +202,9 @@ constexpr uint32_t kMaxReflectionBlurRays = 2;  // extra rays when --rt-samples 
 constexpr uint32_t kDefaultRtEntityLod = 512;   // max decorative entities with full RT shading (0 = all)
 constexpr float kDefaultRtLodThreshold = 0.0f;  // screen-space area threshold (pixels^2); 0 = use count-based
 constexpr uint32_t kDefaultRtDecimation = 1;    // pixel decimation for decorative (1=full, 2=2x2 block, 4=4x4)
+
+// Step 13a: memory budget logging interval (frames).
+constexpr uint32_t kMemoryBudgetLogInterval = 60;
 
 // Step 9 (per-stage GPU timestamps) + Step 11 (fragment/mesh / RT pass): one
 // start/end pair per stage per frame slot.
@@ -988,6 +1000,35 @@ Entity makeObjectEntity(Vec2 pos, float baseScale, float rot, float rotSpeed) {
     return entity;
 }
 
+// Step 13a: log VK_EXT_memory_budget heap budget/usage.
+// Use vkGetPhysicalDeviceMemoryProperties2 with VkPhysicalDeviceMemoryBudgetPropertiesEXT in pNext chain.
+// This avoids needing the vkGetPhysicalDeviceMemoryBudgetPropertiesEXT function which may not be
+// exposed by the loader even when the extension is supported.
+static void logMemoryBudgetStatic(VkPhysicalDevice pd) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 memProps2{};
+    memProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    memProps2.pNext = &budget;
+    vkGetPhysicalDeviceMemoryProperties2(pd, &memProps2);
+
+    std::cout << "[MemoryBudget] Heaps: " << memProps2.memoryProperties.memoryHeapCount << "\n";
+    for (uint32_t i = 0; i < memProps2.memoryProperties.memoryHeapCount; ++i) {
+        const VkDeviceSize b = budget.heapBudget[i];
+        const VkDeviceSize u = budget.heapUsage[i];
+        const bool deviceLocal =
+            (memProps2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        const double pct = b > 0 ? 100.0 * static_cast<double>(u) / static_cast<double>(b) : 0.0;
+        std::cout << "  Heap " << i << (deviceLocal ? " (VRAM)" : " (host)")
+                  << ": budget=" << (b / (1024 * 1024)) << " MB, "
+                  << "usage=" << (u / (1024 * 1024)) << " MB, "
+                  << "usage%=" << std::fixed << std::setprecision(2) << pct << "%"
+                  << std::defaultfloat << std::setprecision(6);
+        if (pct > 85.0) std::cout << "  ** WARNING >85% **";
+        std::cout << "\n";
+    }
+}
+
 struct QueueFamilyIndices {
     std::optional<uint32_t> graphics;
     std::optional<uint32_t> present;
@@ -1006,7 +1047,8 @@ public:
     explicit VulkanApp(int maxFrames, bool mlpEnabled, bool forceLegacyParticles,
                        bool noVsync, bool tlasRebuild, uint32_t rtSamples,
                        bool reflections, uint32_t entityCount, uint32_t particleCount,
-                       uint32_t rtEntityLod, float rtLodThreshold, uint32_t rtDecimation)
+                       uint32_t rtEntityLod, float rtLodThreshold, uint32_t rtDecimation,
+                       bool useDescriptorBuffer)
         : rtSamples_(rtSamples),
           reflections_(reflections),
           entityCount_(entityCount),
@@ -1027,7 +1069,8 @@ public:
           mlpEnabled_(mlpEnabled),
           forceLegacyParticles_(forceLegacyParticles),
           noVsync_(noVsync),
-          tlasRebuild_(tlasRebuild) {}
+          tlasRebuild_(tlasRebuild),
+          useDescriptorBuffer_(useDescriptorBuffer) {}
 
     void run() {
         try {
@@ -1076,6 +1119,18 @@ private:
         createSurface();
         pickPhysicalDevice();
         createLogicalDevice();
+
+        // Step 13a: init sub-allocator (device-local blocks only)
+        g_subAlloc = new step13::SubAllocator();
+        g_subAlloc->init(device_);
+        step13::setPhysicalDevice(*g_subAlloc, physicalDevice_);
+
+        // Step 13a: probe VK_EXT_memory_budget
+        g_memBudgetAvailable = deviceExtensionSupported(
+            physicalDevice_, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        std::cout << "VK_EXT_memory_budget: "
+                  << (g_memBudgetAvailable ? "available" : "not available") << "\n";
+
         createSwapchain();
         createImageViews();
         createRenderPass();
@@ -1550,11 +1605,17 @@ private:
         enabledMesh.taskShader = VK_TRUE;
         enabledMesh.meshShader = VK_TRUE;
 
+        // Step 13b: descriptor buffer features
+        VkPhysicalDeviceDescriptorBufferFeaturesEXT enabledDescriptorBuffer{};
+        enabledDescriptorBuffer.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+        enabledDescriptorBuffer.descriptorBuffer = VK_TRUE;
+        enabledDescriptorBuffer.pNext = &enabledMesh;
+
         VkPhysicalDeviceAccelerationStructureFeaturesKHR enabledAs{};
         enabledAs.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
         enabledAs.accelerationStructure = VK_TRUE;
-        enabledAs.pNext = &enabledMesh;
+        enabledAs.pNext = useDescriptorBuffer_ ? static_cast<void*>(&enabledDescriptorBuffer) : static_cast<void*>(&enabledMesh);
 
         VkPhysicalDeviceRayQueryFeaturesKHR enabledRq{};
         enabledRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
@@ -1583,7 +1644,18 @@ private:
             VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
             VK_EXT_MESH_SHADER_EXTENSION_NAME,  // Step 9: always enabled (entity pipeline)
             VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,  // Step 10: timeline semaphore
+            VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,  // Step 13a: memory budget
         };
+        // Step 13b: experimental descriptor buffer for UBO+TLAS
+        if (useDescriptorBuffer_) {
+            if (deviceExtensionSupported(physicalDevice_, VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)) {
+                deviceExtensions.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+                std::cout << "VK_EXT_descriptor_buffer: enabled\n";
+            } else {
+                std::cout << "VK_EXT_descriptor_buffer: not supported, falling back to descriptor sets\n";
+                useDescriptorBuffer_ = false;
+            }
+        }
 
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1610,6 +1682,7 @@ private:
                                         : ", particles legacy via --legacy-particles")
                   << "; entity task+mesh always active)"
                   << " + VK_KHR_timeline_semaphore"
+                  << " + VK_EXT_memory_budget"
                   << "; queues retrieved.\n";
 
         loadRayTracingFunctions();
@@ -2899,6 +2972,24 @@ private:
 
         VkMemoryRequirements memoryRequirements{};
         vkGetBufferMemoryRequirements(device_, buffer, &memoryRequirements);
+
+        // Step 13a: try sub-allocator for pure device-local buffers (not mapped,
+        // not HOST_VISIBLE). Sub-allocated buffers set memory = VK_NULL_HANDLE so
+        // cleanup() skips vkFreeMemory (SubAllocator::destroy() frees blocks).
+        const bool deviceLocalOnly =
+            (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+            (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0;
+        if (g_subAlloc != nullptr && deviceLocalOnly) {
+            step13::SubAllocation sub{};
+            if (g_subAlloc->allocate(memoryRequirements, sub)) {
+                check(vkBindBufferMemory(device_, buffer, sub.memory, sub.offset),
+                      "vkBindBufferMemory(sub-alloc)");
+                memory = VK_NULL_HANDLE;  // cleanup skips vkFreeMemory
+                totalDeviceAllocated_ += memoryRequirements.size;
+                return;
+            }
+            std::cout << "[SubAlloc] fallback to vkAllocateMemory (" << size << " B)\n";
+        }
 
         VkMemoryAllocateInfo allocInfo{};
         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -4707,7 +4798,9 @@ private:
     // worker-side recording error on the main thread, and collect timing stats.
     void waitForRecordingWorkers() {
         double workerRecordSumMs = 0.0;
-        for (RecordingWorker& worker : recordingWorkers_) {
+        double workerTimes[kRecordingWorkerCount] = {0.0, 0.0};
+        for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
+            RecordingWorker& worker = recordingWorkers_[w];
             std::exception_ptr error;
             double recordMs = 0.0;
             {
@@ -4717,11 +4810,30 @@ private:
                 recordMs = worker.lastRecordMs;
             }
             workerRecordSumMs += recordMs;
+            workerTimes[w] = recordMs;
             if (error) {
                 std::rethrow_exception(error);
             }
         }
         cpuLastWorkerAvgMs_ = workerRecordSumMs / static_cast<double>(kRecordingWorkerCount);
+        
+        // Step 13b: worker balance detection (>30% imbalance)
+        // Log imbalance if worker time differs from average by >30% (max 5 logs)
+        static uint32_t imbalanceLogCount = 0;
+        const double imbalanceThreshold = 0.30;  // 30%
+        for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
+            if (cpuLastWorkerAvgMs_ > 0.0) {
+                double deviation = std::abs(workerTimes[w] - cpuLastWorkerAvgMs_) / cpuLastWorkerAvgMs_;
+                if (deviation > imbalanceThreshold && imbalanceLogCount < 5) {
+                    std::cout << "[WorkerBalance] Worker " << w << " imbalance: "
+                              << std::fixed << std::setprecision(2) << (deviation * 100.0) << "% "
+                              << "(avg=" << cpuLastWorkerAvgMs_ << " ms, worker=" << workerTimes[w] << " ms)\n"
+                              << std::defaultfloat << std::setprecision(6);
+                    ++imbalanceLogCount;
+                }
+            }
+        }
+        
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - recordingWindowStart_).count();
         recordingWindowMsSum_ += elapsedMs;
@@ -5896,6 +6008,12 @@ private:
             recordCpuProfileFrame(elapsedMs(frameStart));
             ++renderedFrames;
 
+            // Step 13a: periodic memory budget logging (every kMemoryBudgetLogInterval frames)
+            if (g_memBudgetAvailable && g_subAlloc &&
+                renderedFrames % kMemoryBudgetLogInterval == 0) {
+                logMemoryBudgetStatic(physicalDevice_);
+            }
+
             if (maxFrames_ > 0 &&
                 renderedFrames >= static_cast<uint64_t>(maxFrames_)) {
                 std::cout << "Rendered " << renderedFrames
@@ -6410,6 +6528,19 @@ private:
                 vkDestroySemaphore(device_, timelineSemaphore_, nullptr);
                 timelineSemaphore_ = VK_NULL_HANDLE;
             }
+
+            // Step 13a: destroy sub-allocator AFTER all buffers are destroyed.
+            if (g_subAlloc != nullptr) {
+                g_subAlloc->destroy();
+                delete g_subAlloc;
+                g_subAlloc = nullptr;
+            }
+
+            // Step 13a: final memory budget
+            if (g_memBudgetAvailable) {
+                logMemoryBudgetStatic(physicalDevice_);
+            }
+
             vkDestroyDevice(device_, nullptr);
             device_ = VK_NULL_HANDLE;
         }
@@ -6703,6 +6834,7 @@ private:
     bool forceLegacyParticles_ = false;  // true with --legacy-particles: skip mesh pipeline
     bool noVsync_ = false;        // --no-vsync: use MAILBOX/IMMEDIATE present mode
     bool tlasRebuild_ = false;    // --tlas-rebuild: force full rebuild every frame
+    bool useDescriptorBuffer_ = false;  // --descriptor-buffer: experimental VK_EXT_descriptor_buffer
     TlasUpdateMode tlasMode_ = kDefaultTlasMode;  // TLAS update mode chosen this frame
     uint32_t lastTlasInstanceCount_ = 0;          // previous frame's TLAS instance count
     TlasUpdateMode lastLoggedTlasMode_ = TlasUpdateMode::Update;
@@ -6738,6 +6870,7 @@ int main(int argc, char** argv) {
     uint32_t rtEntityLod = kDefaultRtEntityLod;
     float rtLodThreshold = kDefaultRtLodThreshold;
     uint32_t rtDecimation = kDefaultRtDecimation;
+    bool useDescriptorBuffer = false;  // Step 13b: experimental descriptor buffer
 
     auto parseUnsigned = [](const char* text, uint32_t& out) -> bool {
         if (text == nullptr || *text == '\0' || *text == '-') {
@@ -6809,6 +6942,9 @@ int main(int argc, char** argv) {
                 return EXIT_FAILURE;
             }
             rtDecimation = value;
+        } else if (argument == "--descriptor-buffer") {
+            // Step 13b: experimental descriptor buffer for UBO+TLAS
+            useDescriptorBuffer = true;
         } else if (argument == "--particle-count" && i + 1 < argc) {
             uint32_t value = 0;
             if (!parseUnsigned(argv[++i], value) || value == 0 ||
@@ -6822,7 +6958,7 @@ int main(int argc, char** argv) {
             particleCount = value;
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles] "
-                         "[--no-vsync] [--tlas-rebuild]\n"
+                         "[--no-vsync] [--tlas-rebuild] [--descriptor-buffer]\n"
                          "       [--rt-samples N] [--reflections] [--entity-count K] "
                          "[--particle-count P] [--rt-entity-lod K] [--rt-lod-threshold F] [--rt-decimation N]\n"
                          "  --frames N           render N frames, then exit (0 = run until window closes)\n"
@@ -6831,6 +6967,7 @@ int main(int argc, char** argv) {
                          "                       the VK_EXT_mesh_shader task+mesh particle pipeline\n"
                          "  --no-vsync           disable vsync (use MAILBOX or IMMEDIATE present mode)\n"
                          "  --tlas-rebuild       force TLAS full rebuild every frame (instead of UPDATE mode)\n"
+                         "  --descriptor-buffer  (experimental) use VK_EXT_descriptor_buffer for UBO+TLAS\n"
                          "  --rt-samples N       shadow rays per RT pixel: 1 (A/B baseline), 2, 4 (default), 8\n"
                          "  --reflections        enable floor RT reflections in background.frag\n"
                          "  --entity-count K     decorative GPU entities (multiple of 64, default 4096)\n"
@@ -6858,7 +6995,7 @@ int main(int argc, char** argv) {
     try {
         VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild,
                       rtSamples, reflections, entityCount, particleCount,
-                      rtEntityLod, rtLodThreshold, rtDecimation);
+                      rtEntityLod, rtLodThreshold, rtDecimation, useDescriptorBuffer);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";
