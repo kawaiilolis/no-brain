@@ -264,7 +264,7 @@ uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity 
     return despawned;
 }
 
-void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt) {
+void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt, float invulnTime) {
     if (player.invulnTimer > 0.0f) return; // invulnerable
 
     AABB playerBox = makeAABB(player.pos, player.baseScale);
@@ -276,7 +276,7 @@ void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCo
         if (overlaps(playerBox, enemyBox)) {
             // Damage!
             player.hp -= 1;
-            player.invulnTimer = 1.0f; // 1 second invulnerability
+            player.invulnTimer = invulnTime; // configurable via --invuln-time
             // Flash effect handled by updatePlayerInvuln
             break; // Only one hit per frame
         }

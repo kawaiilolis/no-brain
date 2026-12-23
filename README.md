@@ -267,7 +267,7 @@ cmake --build build
 | `--reflection-decimation N` | 1 / 2 / 4 | 1 | Giảm mật độ tia phản chiếu sàn: 1 = full, 2 = checkerboard (50%), 4 = 2×2 block (25%) |
 | `--player-hp N` | 1..10 | 3 | HP của player |
 | `--enemy-hp N` | 1..10 | 3 | HP mỗi enemy |
-| `--invuln-time S` | 0..5 s | 1 | Bất tử sau khi trúng đòn (được lưu; logic sát thương hiện dùng mốc 1 s) |
+| `--invuln-time S` | 0..5 s | 1 | Bất tử sau khi trúng đòn |
 | `--respawn-time S` | 0..10 s | 3 | Thời gian enemy chết chờ hồi sinh |
 | `--fire-cooldown S` | 0.05..2 s | 0.25 | Cooldown giữa 2 viên đạn |
 | `--bullet-speed V` | 0.5..20 unit/s | 4 | Tốc độ đạn |
@@ -2691,7 +2691,7 @@ Bước này biến demo di chuyển thành một vòng chơi có luật hẳn h
 
 #### 2. HP + combat
 - Player HP mặc định 3 (`--player-hp`, 1..10), enemy HP mặc định 3 (`--enemy-hp`, 1..10).
-- Enemy ở trạng thái `Attack` chạm player → player mất 1 HP và **bất tử 1 s** (`--invuln-time` 0..5 s được lưu vào cấu hình; logic sát thương hiện dùng mốc 1 s cố định).
+- Enemy ở trạng thái `Attack` chạm player → player mất 1 HP và **bất tử 1 s** (`--invuln-time`, 0..5 s).
 - Enemy hết HP → `EnemyState::Dead`: `scale = 0` (tàng hình, không đổ bóng), chờ `--respawn-time` (mặc định 3 s) rồi hồi sinh tại `home` với HP đầy, về `Idle`. Log `[Enemy] enemy[i] dead -> respawn in 3s` / `respawned`.
 - Va chạm player–enemy giờ gây sát thương thật; log `Hit: player-enemy[i]` của bước 6 được thay bằng hệ damage này.
 
@@ -2705,14 +2705,14 @@ Bước này biến demo di chuyển thành một vòng chơi có luật hẳn h
 |---|---|---|---|
 | `--player-hp N` | 1..10 | 3 | HP của player |
 | `--enemy-hp N` | 1..10 | 3 | HP mỗi enemy |
-| `--invuln-time S` | 0..5 s | 1 | Thời gian bất tử sau khi trúng đòn (được lưu, logic hiện dùng 1 s) |
+| `--invuln-time S` | 0..5 s | 1 | Thời gian bất tử sau khi trúng đòn |
 | `--respawn-time S` | 0..10 s | 3 | Thời gian enemy chết chờ hồi sinh |
 | `--fire-cooldown S` | 0.05..2 s | 0.25 | Cooldown giữa 2 viên đạn |
 | `--bullet-speed V` | 0.5..20 unit/s | 4 | Tốc độ đạn |
 | `--bullet-life S` | 0.1..10 s | 2 | Tuổi thọ đạn |
 | `--survive-time S` | 1..300 s | 60 | Sống sót đủ lâu để thắng |
 
-Lưu ý: `--help` hiện chưa liệt kê 8 cờ này (in từ danh sách cũ trong `main()`).
+Tất cả cờ gameplay đều có trong `--help`.
 
 #### 5. Kết quả kiểm chứng
 | Test | Kết quả |
@@ -2741,6 +2741,7 @@ Lưu ý: `--help` hiện chưa liệt kê 8 cờ này (in từ danh sách cũ tr
 - **Sửa**: `src/main.cpp` (8 cờ mới, tham số constructor, cập nhật `updateGame`, render đạn, `bulletModelMatrix`)
 - **Sửa**: `README.md` (nội dung này)
 - Không đụng shader nào trong Step 16.
+- **Dọn dẹp ngay sau Step 16**: nối `--invuln-time` vào logic sát thương (`processEnemyPlayerDamage` nhận thêm `invulnTime`), `--help` liệt kê đủ 8 cờ gameplay, xử lý `EnemyState::Dead` trong switch tint, và bỏ các barrier V1 còn sót từ Step 14 → build trở lại **0 warning**.
 
 ---
 

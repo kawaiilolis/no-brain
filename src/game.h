@@ -133,7 +133,7 @@ bool tryFireBullet(Bullet bullets[], uint32_t count, const Entity& player, float
 uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity enemies[], uint32_t enemyCount);
 
 // Handles enemy-player collision damage (only when enemy is in Attack state)
-void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt);
+void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt, float invulnTime);
 
 // Updates player invulnerability timer and visual pulse effect
 void updatePlayerInvuln(Entity& player, float dt);

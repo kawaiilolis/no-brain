@@ -935,6 +935,7 @@ Vec4 enemyStateTint(EnemyState state) {
         case EnemyState::Patrol: return {0.35f, 0.70f, 1.00f, 1.0f};
         case EnemyState::Chase: return {1.00f, 0.85f, 0.20f, 1.0f};
         case EnemyState::Attack: return {1.00f, 0.20f, 0.15f, 1.0f};
+        case EnemyState::Dead: return {0.25f, 0.25f, 0.25f, 1.0f};
     }
     return {1.0f, 1.0f, 1.0f, 1.0f};
 }
@@ -4060,10 +4061,6 @@ private:
         }
 
         // Host writes -> compute shader reads of the fresh feature vectors.
-        VkMemoryBarrier hostBarrier{};
-        hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        hostBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-        hostBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         // Step 14: synchronization2
         VkMemoryBarrier2 hostBarrier2{};
         hostBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -4084,10 +4081,6 @@ private:
         }
 
         // Compute shader SSBO writes -> transfer copy into the staging buffer.
-        VkMemoryBarrier resultBarrier{};
-        resultBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        resultBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        resultBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         // Step 14: synchronization2
         VkMemoryBarrier2 resultBarrier2{};
         resultBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -5247,8 +5240,6 @@ private:
         // their current state via updateEnemyBehavior().
         applyMlpDecisions(player.pos);
 
-        const AABB playerBox = makeAABB(player.pos, player.baseScale);
-
         for (size_t i = 1; i < entities_.size(); ++i) {
             Entity& entity = entities_[i];
 
@@ -5288,7 +5279,7 @@ private:
         game::updateEnemyRespawn(entities_.data(), entities_.size(), dt, respawnTime_);
 
         // Step 16: Process enemy-player damage (only Attack state enemies)
-        game::processEnemyPlayerDamage(entities_[0], entities_.data(), entities_.size(), dt);
+        game::processEnemyPlayerDamage(entities_[0], entities_.data(), entities_.size(), dt, invulnTime_);
 
         // Step 16: Check win/lose conditions
         gameState_ = game::checkWinLose(entities_[0], surviveTime_, gameTime_);
@@ -5357,7 +5348,7 @@ private:
     // entities[0..2], worker 1 draws gameplay entities[3..5] + the particle draw
     // (task/mesh or legacy instanced). Viewport/scissor are dynamic, so every
     // secondary records its own values (not inherited from the primary buffer).
-    void recordSecondaryCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex,
+    void recordSecondaryCommandBuffer(VkCommandBuffer commandBuffer, uint32_t /*imageIndex*/,
                                       uint32_t frameIndex, uint32_t workerIndex) {
         check(vkResetCommandBuffer(commandBuffer, 0),
               "vkResetCommandBuffer(secondary)");
@@ -5570,11 +5561,6 @@ private:
 
         // Clear args (groupCountX/Y/Z + visibleCount) before entity_cull rewrites them.
         vkCmdFillBuffer(commandBuffer, entityArgsBuffer_, 0, sizeof(EntityDrawArgs), 0);
-        VkMemoryBarrier argsClearBarrier{};
-        argsClearBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        argsClearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        argsClearBarrier.dstAccessMask =
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         // Step 14: synchronization2
         VkMemoryBarrier2 argsClearBarrier2{};
         argsClearBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -5603,16 +5589,8 @@ private:
         // The particle SSBO is read by the mesh shader (task+mesh path) or by the
         // legacy vertex shader (fallback); use the matching consumer stage in the
         // WAR/RAW barriers around the compute dispatch.
-        const VkPipelineStageFlags particleConsumerStage =
-            useMeshParticles_ ? VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT
-                              : VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
-
         // WAR barrier: the previous frame's particle mesh/vertex shader must finish
         // reading the SSBO before this frame's compute shader overwrites it.
-        VkMemoryBarrier particleWarBarrier{};
-        particleWarBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        particleWarBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        particleWarBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         // Step 14: synchronization2
         VkMemoryBarrier2 particleWarBarrier2{};
         particleWarBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -5636,10 +5614,6 @@ private:
                             true);
 
         // RAW barrier: compute shader SSBO writes -> particle mesh/vertex shader reads.
-        VkMemoryBarrier particleBarrier{};
-        particleBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        particleBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        particleBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         // Step 14: synchronization2
         VkMemoryBarrier2 particleBarrier2{};
         particleBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -5672,10 +5646,6 @@ private:
                             true);
 
         // RAW barrier: entity SSBO writes -> entity_cull + write_tlas_instances reads.
-        VkMemoryBarrier entityRawBarrier{};
-        entityRawBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        entityRawBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        entityRawBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         // Step 14: synchronization2
         VkMemoryBarrier2 entityRawBarrier2{};
         entityRawBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -5753,10 +5723,6 @@ private:
 
         // RAW: compute writes the TLAS instance buffer -> acceleration structure build
         // reads it (access type ACCELERATION_STRUCTURE_READ at the AS build stage).
-        VkMemoryBarrier tlasInputBarrier{};
-        tlasInputBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        tlasInputBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        tlasInputBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
         // Step 14: synchronization2
         VkMemoryBarrier2 tlasInputBarrier2{};
         tlasInputBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -5857,10 +5823,6 @@ private:
         tlasMode_ = chosenMode;
 
         // Make the freshly built TLAS visible to the fragment shader ray queries.
-        VkMemoryBarrier tlasBarrier{};
-        tlasBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        tlasBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        tlasBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
         // Step 14: synchronization2
         VkMemoryBarrier2 tlasBarrier2{};
         tlasBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -7311,6 +7273,8 @@ int main(int argc, char** argv) {
                          "[--no-vsync] [--tlas-rebuild] [--descriptor-buffer]\n"
                          "       [--rt-samples N] [--reflections] [--reflection-decimation N] [--entity-count K] "
                          "[--particle-count P] [--rt-entity-lod K] [--rt-lod-threshold F] [--rt-decimation N]\n"
+                         "       [--player-hp N] [--enemy-hp N] [--invuln-time S] [--respawn-time S] "
+                         "[--fire-cooldown S] [--bullet-speed V] [--bullet-life S] [--survive-time S]\n"
                          "  --frames N           render N frames, then exit (0 = run until window closes)\n"
                          "  --fsm                disable the GPU MLP policy and use the pure C++ FSM only\n"
                          "  --legacy-particles   use the old particle.vert instanced quad draw instead of\n"
@@ -7325,7 +7289,15 @@ int main(int argc, char** argv) {
                          "  --particle-count P   particles (multiple of 64, default 16384)\n"
                          "  --rt-entity-lod K    max decorative entities with full RT (0 = all, default 512)\n"
                          "  --rt-lod-threshold F screen-space area threshold (pixels^2, 0 = count-based)\n"
-                         "  --rt-decimation N    pixel decimation for decorative (1,2,4,8,16; default 1)\n";
+                         "  --rt-decimation N    pixel decimation for decorative (1,2,4,8,16; default 1)\n"
+                         "  --player-hp N        player HP (1..10, default 3)\n"
+                         "  --enemy-hp N         enemy HP (1..10, default 3)\n"
+                         "  --invuln-time S      invulnerability after a hit (0..5 s, default 1)\n"
+                         "  --respawn-time S     enemy respawn delay after death (0..10 s, default 3)\n"
+                         "  --fire-cooldown S    delay between bullets (0.05..2 s, default 0.25)\n"
+                         "  --bullet-speed V     bullet speed (0.5..20 units/s, default 4)\n"
+                         "  --bullet-life S      bullet lifetime (0.1..10 s, default 2)\n"
+                         "  --survive-time S     survive this long to win (1..300 s, default 60)\n";
             return EXIT_SUCCESS;
         } else {
             std::cerr << "Unknown or incomplete argument: " << argument << "\n";
