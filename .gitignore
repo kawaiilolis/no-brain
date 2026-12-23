@@ -2,3 +2,5 @@ build/
 out/
 .vs/
 *.user
+vk_probe_*
+*.exe
