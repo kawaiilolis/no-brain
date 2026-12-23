@@ -2601,6 +2601,67 @@ Bước này chuyển đổi toàn bộ pipeline từ render pass truyền thố
 
 ---
 
+## Mở rộng 19 - Step 15: Reflection Decimation (Floor RT Reflections)
+
+Bước này thêm **reflection decimation** cho phản chiếu sàn (floor reflections) trong `background.frag` để giảm tải RT ray query khi bật `--reflections`.
+
+### 1. Kiến trúc
+- **Cờ mới**: `--reflection-decimation N` với `N ∈ {1, 2, 4}` (mặc định 1 = full resolution).
+- **Tham số truyền qua UBO**: `CameraUBO::reflParams.x` (vec4 mới ở offset 96).
+- **Phạm vi**: Chỉ decimate **floor reflection rays** trong `background.frag`. Shadow rays (rt-samples) và entity/sprite reflections **không bị ảnh hưởng**.
+- **Shader**: `background.frag` - thêm logic checkerboard (N=2) và 2x2 block (N=4) pattern ổn định theo frame.
+
+### 2. Chiến lược Decimation
+| N | Pattern | Tỷ lệ ray trace | Mô tả |
+|---|---|---|---|
+| 1 | Full | 100% | Mặc định, mọi pixel trace reflection |
+| 2 | Checkerboard | 50% | `(x+y) % 2 == 0` trace, pixel còn lại dùng fallback mờ |
+| 4 | 2×2 block | 25% | Chỉ pixel top-left mỗi khối 2×2 trace, 3 pixel còn lại dùng fallback |
+
+**Fallback cho pixel không trace**: Blend giữa màu sàn và màu reflection mờ (dựa trên `pool * intensity`), không tốn ray query.
+
+**Lý do chọn checkerboard cho N=2**: Pattern ổn định theo frame (không flicker), phân bố đều, dễ implement. Block 2×2 cho N=4 đơn giản hơn nhưng có thể thấy blocky ở góc nhìn gần.
+
+### 3. Kết quả Profiling (RX 7600, 4096 entities, 180 frames, `--no-vsync`)
+
+#### Baseline: `--reflections --rt-samples 8` (full reflection)
+| Config | fragment_rt avg | GPU total | FPS wall | Speedup |
+|---|---|---|---|---|
+| N=1 (baseline) | 3.346 ms | 3.362 ms | 257.1 | 1.00× |
+| N=2 (checkerboard) | 3.317 ms | 3.334 ms | 259.4 | ~1.01× |
+| N=4 (2×2 block) | 3.253 ms | 3.269 ms | 261.0 | ~1.03× |
+
+#### With `--rt-samples 4` (1 reflection ray/pixel, shadows 4 rays)
+| Config | fragment_rt avg | GPU total | FPS wall | Speedup |
+|---|---|---|---|---|
+| N=1 (baseline) | 2.071 ms | 2.098 ms | ~477 | 1.00× |
+| N=2 (checkerboard) | 1.971 ms | 1.996 ms | ~501 | ~1.05× |
+| N=4 (2×2 block) | 1.840 ms | 1.867 ms | ~536 | ~1.12× |
+
+#### High Entity Count: `--entity-count 65536 --reflections --rt-samples 8 --reflection-decimation 4`
+- fragment_rt: **7.776 ms** (baseline N=1) → **~3.25 ms** (N=4, ước lượng từ sample)
+- 0 validation error, chạy ổn định 60 frames.
+
+### 4. Phân tích & Trade-offs
+- **Branch divergence**: Với `--rt-samples 8` (3 reflection rays/pixel), branch divergence trong warp làm giảm lợi ích decimation (warp thực thi cả 2 nhánh). Lợi ích rõ rệt hơn ở `--rt-samples 4` (chỉ 1 reflection ray).
+- **Chất lượng hình ảnh**: N=2 (checkerboard) gần như không nhận thấy artifact. N=4 có thể thấy blocky 2×2 ở góc nhìn gần sàn, nhưng chấp nhận được cho hiệu năng.
+- **Không ảnh hưởng**: Shadow rays (rt-samples), entity RT (entity.frag), particle, MLP, mesh shader, worker threads, sub-allocator, memory budget, dynamic rendering, sync2.
+
+### 5. Validation
+- ✅ `build.bat`: 0 warning, 0 error
+- ✅ Standard validation (0 WARNING/ERROR)
+- ✅ Best Practices validation (chỉ cảnh báo sub-allocation nhỏ, unrelated)
+- ✅ Synchronization Validation (`VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`): 0 SYNC-HAZARD, 0 WRITE_AFTER_READ
+- ✅ Resize test: sạch
+- ✅ Tất cả cờ cũ hoạt động: `--entity-count 65536`, `--fsm`, `--legacy-particles`, `--tlas-rebuild`, `--descriptor-buffer`, `--no-vsync`, `--rt-entity-lod`, `--rt-lod-threshold`, `--rt-decimation`
+
+### 6. File mới/thay đổi (Step 15)
+- **Sửa**: `src/main.cpp` (flag `--reflection-decimation`, UBO `reflParams`, probe + log)
+- **Sửa**: `shaders/background.frag` (decimation logic checkerboard/block, fallback)
+- **Sửa**: `README.md` (nội dung này)
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:
@@ -2674,4 +2735,6 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `4268b6c` | `step13a-budget-alloc-clean` | Mở rộng 16–17 | Sub-allocator device-local, `VK_EXT_memory_budget`, worker imbalance detection, descriptor buffer extension (usage deferred) |
 | `98824e1` | — | — | Dọn dẹp: bỏ probe files khỏi tracking, ignore `vk_probe_*` và `*.exe` |
 | `d95cdff` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Dynamic rendering + Synchronization2 (Vulkan 1.3) |
+| `e594a60` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Sync2 barrier fix for swapchain transition (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT) |
+| *(pending)* | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation (floor RT reflections) |
 

@@ -26,8 +26,9 @@ layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
-    vec4 light;     // xy = orbiting light, z = intensity, w = time
-    vec4 rtParams;  // x = rt samples, y = reflections, z = light disk radius, w = time
+    vec4 light;      // xy = orbiting light, z = intensity, w = time
+    vec4 rtParams;   // x = rt samples, y = reflections, z = light disk radius, w = time
+    vec4 reflParams; // x = reflection decimation (1/2/4), y/z/w = reserved
 } camera;
 
 layout(set = 0, binding = 1) uniform sampler2D textures[];
@@ -261,27 +262,61 @@ void main() {
         const int extraRays = shadowSamples <= 1 ? 2 : (shadowSamples == 2 ? 1 : 0);
         const int reflectionSamples = 1 + extraRays;
 
-        // Sprites in the light pool reflect brighter; far from it they dim.
-        const float spriteShade = 0.45 + 0.65 * clamp(pool * intensity, 0.0, 1.0);
-        const vec3 origin = vec3(fragWorldPos, 0.0);
-
-        vec3 reflSum = traceReflectionRay(origin, mirrorDir, spriteShade);
-        if (extraRays > 0) {
-            // Fixed-roughness glossy blur: extra rays on a small cone around the
-            // mirror direction (golden-angle pattern rotated by the pixel hash).
-            const float kGoldenAngle = 2.399963229728653;
-            const vec3 tangent = normalize(cross(mirrorDir, vec3(1.0, 0.0, 0.0)));
-            const vec3 bitangent = cross(mirrorDir, tangent);
-            for (int i = 1; i < reflectionSamples; ++i) {
-                const float fi = float(i);
-                const float theta = fi * kGoldenAngle + pixelHash * 6.28318530718;
-                const float radius = kBlurRoughness * sqrt(fi / float(extraRays));
-                const vec3 blurDir = normalize(
-                    mirrorDir + radius * (cos(theta) * tangent + sin(theta) * bitangent));
-                reflSum += traceReflectionRay(origin, blurDir, spriteShade);
+        // Step 15: Reflection decimation (1=full, 2=checkerboard, 4=2x2 block).
+        // Only a subset of pixels trace the expensive reflection rays.
+        const uint reflDecimation = uint(camera.reflParams.x + 0.5);
+        bool traceReflection = true;
+        if (reflDecimation > 1u) {
+            // Checkerboard pattern for 2x, 2x2 block pattern for 4x.
+            // Use pixel coordinates + hash for stable pattern across frames.
+            vec2 pixelCoord = gl_FragCoord.xy;
+            if (reflDecimation == 2u) {
+                // Checkerboard: (x+y) % 2 == 0 traces, others skip
+                traceReflection = (mod(pixelCoord.x + pixelCoord.y, 2.0) < 1.0);
+            } else if (reflDecimation >= 4u) {
+                // 2x2 block: only 1 in 4 pixels traces (top-left of each 2x2)
+                traceReflection = (mod(pixelCoord.x, 2.0) < 1.0) && (mod(pixelCoord.y, 2.0) < 1.0);
             }
         }
-        const vec3 reflColor = reflSum / float(reflectionSamples);
+
+        vec3 reflColor = vec3(0.0);
+        if (traceReflection) {
+            const vec3 viewDir = normalize(fragViewDir);
+            // Reflect the camera view ray off the z = 0 floor (+Z normal) so it
+            // climbs into the extruded sprite boxes.
+            const vec3 mirrorDir = reflect(viewDir, vec3(0.0, 0.0, 1.0));
+            const int extraRays = shadowSamples <= 1 ? 2 : (shadowSamples == 2 ? 1 : 0);
+            const int reflectionSamples = 1 + extraRays;
+
+            // Sprites in the light pool reflect brighter; far from it they dim.
+            const float spriteShade = 0.45 + 0.65 * clamp(pool * intensity, 0.0, 1.0);
+            const vec3 origin = vec3(fragWorldPos, 0.0);
+
+            vec3 reflSum = traceReflectionRay(origin, mirrorDir, spriteShade);
+            if (extraRays > 0) {
+                // Fixed-roughness glossy blur: extra rays on a small cone around the
+                // mirror direction (golden-angle pattern rotated by the pixel hash).
+                const float kGoldenAngle = 2.399963229728653;
+                const vec3 tangent = normalize(cross(mirrorDir, vec3(1.0, 0.0, 0.0)));
+                const vec3 bitangent = cross(mirrorDir, tangent);
+                for (int i = 1; i < reflectionSamples; ++i) {
+                    const float fi = float(i);
+                    const float theta = fi * kGoldenAngle + pixelHash * 6.28318530718;
+                    const float radius = kBlurRoughness * sqrt(fi / float(extraRays));
+                    const vec3 blurDir = normalize(
+                        mirrorDir + radius * (cos(theta) * tangent + sin(theta) * bitangent));
+                    reflSum += traceReflectionRay(origin, blurDir, spriteShade);
+                }
+            }
+            reflColor = reflSum / float(reflectionSamples);
+        } else {
+            // Decimated pixel: use a cheaper approximation.
+            // Blend between floor color and a dark reflection fallback.
+            const vec3 viewDir = normalize(fragViewDir);
+            const float grazing = 1.0 - clamp(-viewDir.z, 0.0, 1.0);
+            const float gloss = 0.34 + 0.35 * grazing;
+            reflColor = vec3(0.02, 0.02, 0.03) * (0.5 + 0.5 * pool * intensity);
+        }
 
         // Glossy floor: blend toward the reflection with a mild grazing boost.
         const float grazing = 1.0 - clamp(-viewDir.z, 0.0, 1.0);

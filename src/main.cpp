@@ -203,6 +203,9 @@ constexpr uint32_t kDefaultRtEntityLod = 512;   // max decorative entities with 
 constexpr float kDefaultRtLodThreshold = 0.0f;  // screen-space area threshold (pixels^2); 0 = use count-based
 constexpr uint32_t kDefaultRtDecimation = 1;    // pixel decimation for decorative (1=full, 2=2x2 block, 4=4x4)
 
+// Step 15: Reflection decimation (floor background reflections only).
+constexpr uint32_t kDefaultReflectionDecimation = 1;  // 1=full, 2=2x2 checkerboard, 4=4x4 block
+
 // Step 13a: memory budget logging interval (frames).
 constexpr uint32_t kMemoryBudgetLogInterval = 60;
 
@@ -561,13 +564,15 @@ struct Vertex {
 // Camera uniform block: view * projection + the orbiting ray-traced point light,
 // one per frame in flight, shared by the sprites, particles and background.
 struct alignas(16) CameraUBO {
-    Mat4 viewProj;  // offset 0,  64 bytes
-    Vec4 light;     // offset 64, 16 bytes: xy = light position, z = intensity, w = time
-    Vec4 rtParams;  // offset 80, 16 bytes: x = rt samples, y = reflections, z = light disk radius, w = time
+    Mat4 viewProj;      // offset 0,  64 bytes
+    Vec4 light;         // offset 64, 16 bytes: xy = light position, z = intensity, w = time
+    Vec4 rtParams;      // offset 80, 16 bytes: x = rt samples, y = reflections, z = light disk radius, w = time
+    Vec4 reflParams;    // offset 96, 16 bytes: x = reflection decimation (1/2/4), y/z/w = reserved
 };
-static_assert(sizeof(CameraUBO) == 96, "CameraUBO must be 96 bytes (mat4 + vec4 light + vec4 rtParams)");
+static_assert(sizeof(CameraUBO) == 112, "CameraUBO must be 112 bytes (mat4 + vec4 light + vec4 rtParams + vec4 reflParams)");
 static_assert(offsetof(CameraUBO, light) == 64, "CameraUBO::light must be at offset 64");
 static_assert(offsetof(CameraUBO, rtParams) == 80, "CameraUBO::rtParams must be at offset 80");
+static_assert(offsetof(CameraUBO, reflParams) == 96, "CameraUBO::reflParams must be at offset 96");
 
 // Per-sprite push constants: model matrix = T * Rz * S (vertex stage), state tint
 // colour and bindless texture index (fragment stage). 64 + 16 + 4 bytes padded to
@@ -1048,7 +1053,7 @@ public:
                        bool noVsync, bool tlasRebuild, uint32_t rtSamples,
                        bool reflections, uint32_t entityCount, uint32_t particleCount,
                        uint32_t rtEntityLod, float rtLodThreshold, uint32_t rtDecimation,
-                       bool useDescriptorBuffer)
+                       uint32_t reflectionDecimation, bool useDescriptorBuffer)
         : rtSamples_(rtSamples),
           reflections_(reflections),
           entityCount_(entityCount),
@@ -1056,6 +1061,7 @@ public:
           rtEntityLod_(rtEntityLod),
           rtLodThreshold_(rtLodThreshold),
           rtDecimation_(rtDecimation),
+          reflectionDecimation_(reflectionDecimation),
           particleWorkgroups_((particleCount + kParticleWorkgroupSize - 1) /
                               kParticleWorkgroupSize),
           particleMeshWorkgroups_((particleCount + kParticleMeshInvocations - 1) /
@@ -5263,8 +5269,10 @@ private:
         // z = light disk radius for soft shadows, w = simulation time).
         ubo.rtParams = {static_cast<float>(rtSamples_), reflections_ ? 1.0f : 0.0f,
                         kLightDiskRadius, simulationTime_};
+        // Step 15: Reflection parameters (x = decimation factor, y/z/w = reserved).
+        ubo.reflParams = {static_cast<float>(reflectionDecimation_), 0.0f, 0.0f, 0.0f};
         std::memcpy(uniformBuffersMapped_[frameIndex], &ubo, sizeof(ubo));
-    }
+    }
 
     // Per-sprite model matrix: translate * rotate around Z * scale.
     static Mat4 entityModelMatrix(const Entity& entity) {
@@ -6800,6 +6808,7 @@ private:
     uint32_t rtEntityLod_ = kDefaultRtEntityLod;
     float rtLodThreshold_ = kDefaultRtLodThreshold;
     uint32_t rtDecimation_ = kDefaultRtDecimation;
+    uint32_t reflectionDecimation_ = kDefaultReflectionDecimation;  // Step 15: floor reflection decimation
     uint32_t particleWorkgroups_ = 0;
     uint32_t particleMeshWorkgroups_ = 0;
     uint32_t entityUpdateWorkgroups_ = 0;
@@ -7022,6 +7031,7 @@ int main(int argc, char** argv) {
     uint32_t rtEntityLod = kDefaultRtEntityLod;
     float rtLodThreshold = kDefaultRtLodThreshold;
     uint32_t rtDecimation = kDefaultRtDecimation;
+    uint32_t reflectionDecimation = kDefaultReflectionDecimation;  // Step 15: floor reflection decimation
     bool useDescriptorBuffer = false;  // Step 13b: experimental descriptor buffer
 
     auto parseUnsigned = [](const char* text, uint32_t& out) -> bool {
@@ -7052,6 +7062,13 @@ int main(int argc, char** argv) {
             tlasRebuild = true;
         } else if (argument == "--reflections") {
             reflections = true;
+        } else if (argument == "--reflection-decimation" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value == 0 || (value & (value - 1)) != 0 || value > 4) {
+                std::cerr << "--reflection-decimation expects 1, 2 or 4 (power of two, max 4)\n";
+                return EXIT_FAILURE;
+            }
+            reflectionDecimation = value;
         } else if (argument == "--rt-samples" && i + 1 < argc) {
             uint32_t value = 0;
             if (!parseUnsigned(argv[++i], value) ||
@@ -7111,7 +7128,7 @@ int main(int argc, char** argv) {
         } else if (argument == "--help" || argument == "-h") {
             std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles] "
                          "[--no-vsync] [--tlas-rebuild] [--descriptor-buffer]\n"
-                         "       [--rt-samples N] [--reflections] [--entity-count K] "
+                         "       [--rt-samples N] [--reflections] [--reflection-decimation N] [--entity-count K] "
                          "[--particle-count P] [--rt-entity-lod K] [--rt-lod-threshold F] [--rt-decimation N]\n"
                          "  --frames N           render N frames, then exit (0 = run until window closes)\n"
                          "  --fsm                disable the GPU MLP policy and use the pure C++ FSM only\n"
@@ -7122,6 +7139,7 @@ int main(int argc, char** argv) {
                          "  --descriptor-buffer  (experimental) use VK_EXT_descriptor_buffer for UBO+TLAS\n"
                          "  --rt-samples N       shadow rays per RT pixel: 1 (A/B baseline), 2, 4 (default), 8\n"
                          "  --reflections        enable floor RT reflections in background.frag\n"
+                         "  --reflection-decimation N  floor reflection decimation: 1 (default), 2 (checkerboard), 4 (block)\n"
                          "  --entity-count K     decorative GPU entities (multiple of 64, default 4096)\n"
                          "  --particle-count P   particles (multiple of 64, default 16384)\n"
                          "  --rt-entity-lod K    max decorative entities with full RT (0 = all, default 512)\n"
@@ -7147,7 +7165,7 @@ int main(int argc, char** argv) {
     try {
         VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild,
                       rtSamples, reflections, entityCount, particleCount,
-                      rtEntityLod, rtLodThreshold, rtDecimation, useDescriptorBuffer);
+                      rtEntityLod, rtLodThreshold, rtDecimation, reflectionDecimation, useDescriptorBuffer);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";
