@@ -73,6 +73,57 @@ Bước này thêm:
 
 ---
 
+## Mở rộng 18 - Step 14: Dynamic Rendering + Synchronization2
+
+Bước này chuyển đổi toàn bộ pipeline từ render pass truyền thống (`VkRenderPass` + `VkFramebuffer`) sang **VK_KHR_dynamic_rendering** (Vulkan 1.3 core) và chuyển toàn bộ barrier sang **VK_KHR_synchronization2** (`vkCmdPipelineBarrier2` + `VkDependencyInfo`).
+
+### 1. Dynamic Rendering (VK_KHR_dynamic_rendering)
+- **Bỏ hoàn toàn**: `createRenderPass()`, `createFramebuffers()`, `VkRenderPass`, `VkFramebuffer`.
+- **Pipeline creation**: Mọi graphics pipeline (sprite, background, particle, entity) dùng `VkPipelineRenderingCreateInfo` với `colorAttachmentCount=1`, `pColorAttachmentFormats=&swapchainFormat_`, `renderPass=VK_NULL_HANDLE`.
+- **Render loop**: Thay `vkCmdBeginRenderPass`/`vkCmdEndRenderPass` bằng `vkCmdBeginRendering`/`vkCmdEndRendering` với `VkRenderingInfo` + `VkRenderingAttachmentInfo`.
+  - `VkRenderingInfo::flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT` (vì dùng secondary command buffers).
+  - `VkRenderingAttachmentInfo`: `imageView = swapchainImageViews_[imageIndex]`, `loadOp=CLEAR`, `storeOp=STORE`, `clearValue` dark blue.
+- **Secondary command buffers**: Được record với `VkCommandBufferInheritanceRenderingInfo` (colorAttachmentCount=1, pColorAttachmentFormats=&swapchainFormat_, rasterizationSamples=VK_SAMPLE_COUNT_1_BIT) trong `pNext` của `VkCommandBufferInheritanceInfo`. Flags: `VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT`.
+- **Image layout transitions**: Trước rendering: `UNDEFINED` → `COLOR_ATTACHMENT_OPTIMAL`; sau rendering: `COLOR_ATTACHMENT_OPTIMAL` → `PRESENT_SRC_KHR` (qua `vkCmdPipelineBarrier2` với `VkImageMemoryBarrier2`).
+- **Resize**: Không cần tạo lại render pass/framebuffer; pipeline giữ nguyên vì `swapchainFormat_` không đổi. Chỉ `swapchainImageViews_` được tạo lại.
+- **Cleanup**: Không destroy render pass/framebuffer (chỉ destroy pipelines + swapchain image views).
+
+### 2. Synchronization2 (VK_KHR_synchronization2)
+- **Helper function**: `cmdPipelineBarrier2()` wrapper nhận `VkMemoryBarrier2` / `VkImageMemoryBarrier2` (đã chứa `srcStageMask`/`dstStageMask`), xây `VkDependencyInfo` và gọi `vkCmdPipelineBarrier2`.
+- **Chuyển đổi toàn bộ barrier** (15+ barriers):
+  - `transitionImageLayout` (single-time): `VkImageMemoryBarrier2`
+  - MLP compute: host→compute, compute→transfer (`VkMemoryBarrier2`)
+  - Compute pass barriers: entity WAR, args clear, particle WAR/RAW, entity RAW, after-cull, TLAS input, TLAS build completion (`VkMemoryBarrier2` với stage flags `*_2_*` + `VK_ACCESS_2_*`)
+  - Dynamic rendering image transitions: `UNDEFINED`→`COLOR_ATTACHMENT_OPTIMAL` (pre), `COLOR_ATTACHMENT_OPTIMAL`→`PRESENT_SRC_KHR` (post) dùng `VkImageMemoryBarrier2`
+  - Post-draw diagnostic barrier: `VkMemoryBarrier2`
+- **Stage/Access flags**: Dùng `VK_PIPELINE_STAGE_2_*_BIT` / `VK_ACCESS_2_*_BIT` (Vulkan 1.3 core).
+
+### 3. Vulkan 1.3 Feature Probe
+- `VkPhysicalDeviceVulkan13Features`: `dynamicRendering = 1`, `synchronization2 = 1` (bắt buộc trên RX 7600).
+- Enabled features chain: `enabled13.dynamicRendering = VK_TRUE`, `enabled13.synchronization2 = VK_TRUE` trong pNext chain trước `VkPhysicalDeviceVulkan12Features`.
+
+### 4. Kết quả kiểm chứng
+| Test | Kết quả |
+|---|---|
+| `run.bat --frames 120 --no-vsync` | 0 validation error; dynamic rendering + sync2 hoạt động; 0 leak |
+| `run.bat --frames 60 --no-vsync --entity-count 65536` | 0 validation error; 65536 entities + RT + dynamic rendering + sync2 |
+| `run.bat --frames 60 --no-vsync --reflections` | 0 validation error; RT reflections + dynamic rendering |
+| `run.bat --frames 60 --no-vsync --fsm --legacy-particles --tlas-rebuild --descriptor-buffer` | 0 validation error; mọi cờ Step 12/13a/13b hoạt động |
+| `run.bat --frames 120` (vsync) | 0 validation error; resize sạch, present pacing đúng |
+| **Resize test** (kéo cửa sổ lúc chạy) | Sạch, không validation error, không crash |
+
+### 5. Performance Impact (so với Step 13 baseline)
+- **CPU record phase**: Giảm nhẹ do bỏ render pass begin/end overhead và framebuffer binding.
+- **GPU**: Giống hệt nhau (cùng shader, cùng workload).
+- **Validation layer overhead**: Giảm đáng kể do bỏ render pass/framebuffer object management.
+- **Resize**: Nhanh hơn do không recreate render pass/framebuffer.
+
+### 6. File mới/thay đổi (Step 14)
+- **Sửa**: `src/main.cpp` (probe Vulkan 1.3 features, dynamic rendering, synchronization2, helper `cmdPipelineBarrier2`, chuyển đổi 15+ barriers, render loop, secondary command buffer inheritance)
+- **Sửa**: `README.md` (nội dung này)
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:

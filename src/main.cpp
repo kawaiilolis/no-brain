@@ -1133,17 +1133,16 @@ private:
 
         createSwapchain();
         createImageViews();
-        createRenderPass();
+        // Step 14: no render pass / framebuffers (dynamic rendering)
         createDescriptorSetLayout();
         createPipelineCache();      // Step 10: load cache BEFORE creating any pipeline so it seeds them
         createGraphicsPipeline();
-        createBackgroundPipeline();  // ray-traced floor, depends on renderPass_ + layout
-        createParticlePipeline();    // depends on renderPass_ + descriptorSetLayout_
+        createBackgroundPipeline();  // ray-traced floor
+        createParticlePipeline();    // particle task+mesh
         createEntityPipeline();      // Step 9: task+mesh+frag for GPU-driven entities
         createComputePipeline();     // depends on descriptorSetLayout_
         createEntityComputePipelines();  // Step 9: entity_update + entity_cull + write_tlas_instances
         createMlpPipeline();         // enemy policy MLP compute pipeline (own layout: weights + IO)
-        createFramebuffers();
         createCommandPool();
         createRayTracingAccelerationStructures();  // BLAS + 2 TLAS slots (uses commandPool_)
         createTextureSampler();
@@ -1432,32 +1431,45 @@ private:
         // descriptor arrays (unused slots stay unbound).
         // Ray tracing (ray query) needs VK_KHR_acceleration_structure +
         // VK_KHR_ray_query + bufferDeviceAddress + deferred host operations.
-        VkPhysicalDeviceMeshShaderFeaturesEXT supportedMesh{};
-        supportedMesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        // Step 14: probe Vulkan 1.3 features (dynamicRendering, synchronization2)
+        VkPhysicalDeviceVulkan13Features supported13{};
+        supported13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceVulkan12Features supported12{};
+        supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        supported12.pNext = &supported13;
+        VkPhysicalDeviceRayTracingPipelineFeaturesKHR supportedRtp{};
+        supportedRtp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+        supportedRtp.pNext = &supported12;
+        VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{};
+        supportedRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        supportedRq.pNext = &supportedRtp;
         VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAs{};
         supportedAs.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        supportedAs.pNext = &supportedRq;
         // Step 11 probe: VK_EXT_descriptor_buffer availability is logged only
         // (no descriptor-buffer implementation in this step).
         VkPhysicalDeviceDescriptorBufferFeaturesEXT supportedDescriptorBuffer{};
         supportedDescriptorBuffer.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
-        supportedDescriptorBuffer.pNext = &supportedMesh;
-        supportedAs.pNext = &supportedDescriptorBuffer;
-        VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{};
-        supportedRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-        supportedRq.pNext = &supportedAs;
-        VkPhysicalDeviceRayTracingPipelineFeaturesKHR supportedRtp{};
-        supportedRtp.sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-        supportedRtp.pNext = &supportedRq;
-        VkPhysicalDeviceVulkan12Features supported12{};
-        supported12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        supported12.pNext = &supportedRtp;
+        supportedDescriptorBuffer.pNext = &supportedAs;
+        VkPhysicalDeviceMeshShaderFeaturesEXT supportedMesh{};
+        supportedMesh.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        supportedMesh.pNext = &supportedDescriptorBuffer;
         VkPhysicalDeviceFeatures2 supported2{};
         supported2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-        supported2.pNext = &supported12;
+        supported2.pNext = &supportedMesh;
         vkGetPhysicalDeviceFeatures2(physicalDevice_, &supported2);
+
+        std::cout << "\nVulkan 1.3 features:\n"
+                  << "  dynamicRendering      = " << supported13.dynamicRendering << "\n"
+                  << "  synchronization2      = " << supported13.synchronization2 << "\n";
+        if (!supported13.dynamicRendering || !supported13.synchronization2) {
+            throw std::runtime_error(
+                "Device does not support Vulkan 1.3 dynamicRendering or synchronization2 "
+                "(required for Step 14)");
+        }
 
         std::cout << "\nDescriptor indexing (bindless) support:\n"
                   << "  descriptorIndexing                        = "
@@ -1615,12 +1627,18 @@ private:
         enabledAs.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
         enabledAs.accelerationStructure = VK_TRUE;
-        enabledAs.pNext = useDescriptorBuffer_ ? static_cast<void*>(&enabledDescriptorBuffer) : static_cast<void*>(&enabledMesh);
+        enabledAs.pNext = useDescriptorBuffer_ ? static_cast<void*>(&enabledDescriptorBuffer) : static_cast<void*>(&enabledMesh);
 
         VkPhysicalDeviceRayQueryFeaturesKHR enabledRq{};
         enabledRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
         enabledRq.rayQuery = VK_TRUE;
         enabledRq.pNext = &enabledAs;
+
+        VkPhysicalDeviceVulkan13Features enabled13{};
+        enabled13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        enabled13.dynamicRendering = VK_TRUE;
+        enabled13.synchronization2 = VK_TRUE;
+        enabled13.pNext = &enabledRq;
 
         VkPhysicalDeviceVulkan12Features enabled12{};
         enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -1630,7 +1648,7 @@ private:
         enabled12.descriptorBindingPartiallyBound = VK_TRUE;
         enabled12.bufferDeviceAddress = VK_TRUE;
         enabled12.timelineSemaphore = VK_TRUE;  // Step 10: timeline semaphore (Vulkan 1.2 feature)
-        enabled12.pNext = &enabledRq;
+        enabled12.pNext = &enabled13;
 
         VkPhysicalDeviceFeatures2 enabledFeatures{};
         enabledFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -1974,46 +1992,10 @@ private:
     }
 
     // Step 7: render pass that clears the swapchain image.
+    // Step 14: dynamic rendering - no render pass needed
     void createRenderPass() {
-        VkAttachmentDescription colorAttachment{};
-        colorAttachment.format = swapchainFormat_;
-        colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-
-        VkAttachmentReference colorAttachmentRef{};
-        colorAttachmentRef.attachment = 0;
-        colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-        VkSubpassDescription subpass{};
-        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        subpass.colorAttachmentCount = 1;
-        subpass.pColorAttachments = &colorAttachmentRef;
-
-        VkSubpassDependency dependency{};
-        dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-        dependency.dstSubpass = 0;
-        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.srcAccessMask = 0;
-        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-
-        VkRenderPassCreateInfo renderPassInfo{};
-        renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        renderPassInfo.attachmentCount = 1;
-        renderPassInfo.pAttachments = &colorAttachment;
-        renderPassInfo.subpassCount = 1;
-        renderPassInfo.pSubpasses = &subpass;
-        renderPassInfo.dependencyCount = 1;
-        renderPassInfo.pDependencies = &dependency;
-
-        check(vkCreateRenderPass(device_, &renderPassInfo, nullptr, &renderPass_),
-              "vkCreateRenderPass");
-        std::cout << "Render pass created (clear -> present).\n";
+        // Intentionally empty - using VK_KHR_dynamic_rendering instead
+        std::cout << "Render pass skipped (using dynamic rendering).\n";
     }
 
     // Descriptor set layout shared by the graphics, background, particle, compute
@@ -2271,8 +2253,15 @@ private:
                                      &pipelineLayout_),
               "vkCreatePipelineLayout");
 
+        // Step 14: dynamic rendering - use VkPipelineRenderingCreateInfo instead of renderPass
+        VkPipelineRenderingCreateInfo renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &swapchainFormat_;
+
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.pNext = &renderingInfo;
         pipelineInfo.stageCount = 2;
         pipelineInfo.pStages = shaderStages;
         pipelineInfo.pVertexInputState = &vertexInput;
@@ -2283,13 +2272,13 @@ private:
         pipelineInfo.pColorBlendState = &colorBlending;
         pipelineInfo.pDynamicState = &dynamicState;
         pipelineInfo.layout = pipelineLayout_;
-        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.renderPass = VK_NULL_HANDLE;
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
         check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &graphicsPipeline_),
-              "vkCreateGraphicsPipelines");
+              "vkCreateGraphicsPipelines");
 
         vkDestroyShaderModule(device_, fragModule, nullptr);
         vkDestroyShaderModule(device_, vertModule, nullptr);
@@ -2380,8 +2369,15 @@ private:
                                      &backgroundPipelineLayout_),
               "vkCreatePipelineLayout");
 
+        // Step 14: dynamic rendering - use VkPipelineRenderingCreateInfo instead of renderPass
+        VkPipelineRenderingCreateInfo renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &swapchainFormat_;
+
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.pNext = &renderingInfo;
         pipelineInfo.stageCount = 2;
         pipelineInfo.pStages = shaderStages;
         pipelineInfo.pVertexInputState = &vertexInput;
@@ -2392,13 +2388,13 @@ private:
         pipelineInfo.pColorBlendState = &colorBlending;
         pipelineInfo.pDynamicState = &dynamicState;
         pipelineInfo.layout = backgroundPipelineLayout_;
-        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.renderPass = VK_NULL_HANDLE;
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
         check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &backgroundPipeline_),
-              "vkCreateGraphicsPipelines");
+              "vkCreateGraphicsPipelines");
 
         vkDestroyShaderModule(device_, fragModule, nullptr);
         vkDestroyShaderModule(device_, vertModule, nullptr);
@@ -2564,8 +2560,15 @@ private:
                                      &particlePipelineLayout_),
               "vkCreatePipelineLayout");
 
+        // Step 14: dynamic rendering - use VkPipelineRenderingCreateInfo instead of renderPass
+        VkPipelineRenderingCreateInfo renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &swapchainFormat_;
+
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.pNext = &renderingInfo;
         pipelineInfo.stageCount = stageCount;
         pipelineInfo.pStages = shaderStages.data();
         pipelineInfo.pVertexInputState = &vertexInput;
@@ -2576,13 +2579,13 @@ private:
         pipelineInfo.pColorBlendState = &colorBlending;
         pipelineInfo.pDynamicState = &dynamicState;
         pipelineInfo.layout = particlePipelineLayout_;
-        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.renderPass = VK_NULL_HANDLE;
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
         check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &particlePipeline_),
-              "vkCreateGraphicsPipelines");
+              "vkCreateGraphicsPipelines");
 
         if (fragModule != VK_NULL_HANDLE) vkDestroyShaderModule(device_, fragModule, nullptr);
         if (vertModule != VK_NULL_HANDLE) vkDestroyShaderModule(device_, vertModule, nullptr);
@@ -2712,8 +2715,15 @@ private:
                                      &entityPipelineLayout_),
               "vkCreatePipelineLayout(entity)");
 
+        // Step 14: dynamic rendering - use VkPipelineRenderingCreateInfo instead of renderPass
+        VkPipelineRenderingCreateInfo renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachmentFormats = &swapchainFormat_;
+
         VkGraphicsPipelineCreateInfo pipelineInfo{};
         pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        pipelineInfo.pNext = &renderingInfo;
         pipelineInfo.stageCount = 3;
         pipelineInfo.pStages = shaderStages;
         pipelineInfo.pVertexInputState = &vertexInput;
@@ -2724,13 +2734,13 @@ private:
         pipelineInfo.pColorBlendState = &colorBlending;
         pipelineInfo.pDynamicState = &dynamicState;
         pipelineInfo.layout = entityPipelineLayout_;
-        pipelineInfo.renderPass = renderPass_;
+        pipelineInfo.renderPass = VK_NULL_HANDLE;
         pipelineInfo.subpass = 0;
         pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
         check(vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &pipelineInfo,
                                         nullptr, &entityPipeline_),
-              "vkCreateGraphicsPipelines(entity)");
+              "vkCreateGraphicsPipelines(entity)");
 
         vkDestroyShaderModule(device_, fragModule, nullptr);
         vkDestroyShaderModule(device_, meshModule, nullptr);
@@ -2903,25 +2913,10 @@ private:
     }
 
     // Step 7 (continued): one framebuffer per swapchain image.
+    // Step 14: dynamic rendering - no framebuffers needed
     void createFramebuffers() {
-        swapchainFramebuffers_.resize(swapchainImageViews_.size());
-        for (size_t i = 0; i < swapchainImageViews_.size(); ++i) {
-            const VkImageView attachments[] = {swapchainImageViews_[i]};
-
-            VkFramebufferCreateInfo framebufferInfo{};
-            framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-            framebufferInfo.renderPass = renderPass_;
-            framebufferInfo.attachmentCount = 1;
-            framebufferInfo.pAttachments = attachments;
-            framebufferInfo.width = swapchainExtent_.width;
-            framebufferInfo.height = swapchainExtent_.height;
-            framebufferInfo.layers = 1;
-
-            check(vkCreateFramebuffer(device_, &framebufferInfo, nullptr,
-                                      &swapchainFramebuffers_[i]),
-                  "vkCreateFramebuffer");
-        }
-        std::cout << "Created " << swapchainFramebuffers_.size() << " framebuffers.\n";
+        // Intentionally empty - using VK_KHR_dynamic_rendering instead
+        std::cout << "Framebuffers skipped (using dynamic rendering).\n";
     }
 
     void createCommandPool() {
@@ -3042,6 +3037,46 @@ private:
 
         vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
     }
+
+    // Step 14: synchronization2 helper - convert old-style barrier to vkCmdPipelineBarrier2
+    // The VkMemoryBarrier2/VkImageMemoryBarrier2 structures already contain srcStageMask/dstStageMask
+    void cmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                             uint32_t memoryBarrierCount,
+                             const VkMemoryBarrier2* pMemoryBarriers,
+                             uint32_t bufferMemoryBarrierCount,
+                             const VkBufferMemoryBarrier2* pBufferMemoryBarriers,
+                             uint32_t imageMemoryBarrierCount,
+                             const VkImageMemoryBarrier2* pImageMemoryBarriers) const {
+        VkDependencyInfo dependencyInfo{};
+        dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dependencyInfo.memoryBarrierCount = memoryBarrierCount;
+        dependencyInfo.pMemoryBarriers = pMemoryBarriers;
+        dependencyInfo.bufferMemoryBarrierCount = bufferMemoryBarrierCount;
+        dependencyInfo.pBufferMemoryBarriers = pBufferMemoryBarriers;
+        dependencyInfo.imageMemoryBarrierCount = imageMemoryBarrierCount;
+        dependencyInfo.pImageMemoryBarriers = pImageMemoryBarriers;
+        vkCmdPipelineBarrier2(commandBuffer, &dependencyInfo);
+    }
+
+    // Overload for memory barriers only (most common case)
+    void cmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                             const VkMemoryBarrier2& memoryBarrier) const {
+        VkDependencyInfo dependencyInfo{};
+        dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dependencyInfo.memoryBarrierCount = 1;
+        dependencyInfo.pMemoryBarriers = &memoryBarrier;
+        vkCmdPipelineBarrier2(commandBuffer, &dependencyInfo);
+    }
+
+    // Overload for image memory barriers only
+    void cmdPipelineBarrier2(VkCommandBuffer commandBuffer,
+                             const VkImageMemoryBarrier2& imageMemoryBarrier) const {
+        VkDependencyInfo dependencyInfo{};
+        dependencyInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dependencyInfo.imageMemoryBarrierCount = 1;
+        dependencyInfo.pImageMemoryBarriers = &imageMemoryBarrier;
+        vkCmdPipelineBarrier2(commandBuffer, &dependencyInfo);
+    }
 
     void copyBuffer(VkBuffer source, VkBuffer destination, VkDeviceSize size) const {
         VkCommandBuffer commandBuffer = beginSingleTimeCommands();
@@ -3186,10 +3221,22 @@ private:
             throw std::runtime_error("Unsupported image layout transition");
         }
 
-        vkCmdPipelineBarrier(commandBuffer, sourceStage, destinationStage, 0, 0,
-                             nullptr, 0, nullptr, 1, &barrier);
+        // Step 14: synchronization2 - use vkCmdPipelineBarrier2 with VkDependencyInfo
+        VkImageMemoryBarrier2 barrier2{};
+        barrier2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        barrier2.srcStageMask = sourceStage;
+        barrier2.dstStageMask = destinationStage;
+        barrier2.srcAccessMask = barrier.srcAccessMask;
+        barrier2.dstAccessMask = barrier.dstAccessMask;
+        barrier2.oldLayout = barrier.oldLayout;
+        barrier2.newLayout = barrier.newLayout;
+        barrier2.srcQueueFamilyIndex = barrier.srcQueueFamilyIndex;
+        barrier2.dstQueueFamilyIndex = barrier.dstQueueFamilyIndex;
+        barrier2.image = barrier.image;
+        barrier2.subresourceRange = barrier.subresourceRange;
+        cmdPipelineBarrier2(commandBuffer, barrier2);
         endSingleTimeCommands(commandBuffer);
-    }
+    }
 
     void copyBufferToImage(VkBuffer buffer, VkImage image, uint32_t width,
                            uint32_t height) const {
@@ -3997,9 +4044,14 @@ private:
         hostBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         hostBarrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
         hostBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(mlpCommandBuffer_, VK_PIPELINE_STAGE_HOST_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &hostBarrier, 0,
-                             nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 hostBarrier2{};
+        hostBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        hostBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+        hostBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        hostBarrier2.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        hostBarrier2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        cmdPipelineBarrier2(mlpCommandBuffer_, hostBarrier2);
 
         vkCmdBindPipeline(mlpCommandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE, mlpPipeline_);
         vkCmdBindDescriptorSets(mlpCommandBuffer_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4016,9 +4068,14 @@ private:
         resultBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         resultBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         resultBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(mlpCommandBuffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &resultBarrier, 0,
-                             nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 resultBarrier2{};
+        resultBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        resultBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        resultBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        resultBarrier2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        resultBarrier2.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        cmdPipelineBarrier2(mlpCommandBuffer_, resultBarrier2);
 
         VkBufferCopy copy{};
         copy.size = sizeof(MlpEnemyIo) * kMlpEnemyCount;
@@ -5230,11 +5287,19 @@ private:
         check(vkResetCommandBuffer(commandBuffer, 0),
               "vkResetCommandBuffer(secondary)");
 
+        // Step 14: dynamic rendering - secondary command buffers need inheritance rendering info
+        VkCommandBufferInheritanceRenderingInfo inheritanceRendering{};
+        inheritanceRendering.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+        inheritanceRendering.colorAttachmentCount = 1;
+        inheritanceRendering.pColorAttachmentFormats = &swapchainFormat_;
+        inheritanceRendering.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
         VkCommandBufferInheritanceInfo inheritance{};
         inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
-        inheritance.renderPass = renderPass_;
+        inheritance.pNext = &inheritanceRendering;
+        inheritance.renderPass = VK_NULL_HANDLE;
         inheritance.subpass = 0;
-        inheritance.framebuffer = swapchainFramebuffers_[imageIndex];
+        inheritance.framebuffer = VK_NULL_HANDLE;
         inheritance.occlusionQueryEnable = VK_FALSE;
 
         VkCommandBufferBeginInfo beginInfo{};
@@ -5243,7 +5308,7 @@ private:
                           VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT;
         beginInfo.pInheritanceInfo = &inheritance;
         check(vkBeginCommandBuffer(commandBuffer, &beginInfo),
-              "vkBeginCommandBuffer(secondary)");
+              "vkBeginCommandBuffer(secondary)");
 
         VkViewport viewport{};
         viewport.x = 0.0f;
@@ -5395,15 +5460,21 @@ private:
         entityWarBarrier.dstAccessMask =
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
             VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(commandBuffer,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                 VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
-                                 VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT |
-                                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &entityWarBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 entityWarBarrier2{};
+        entityWarBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        entityWarBarrier2.srcStageMask =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        entityWarBarrier2.dstStageMask =
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        entityWarBarrier2.srcAccessMask = entityWarBarrier.srcAccessMask;
+        entityWarBarrier2.dstAccessMask = entityWarBarrier.dstAccessMask;
+        cmdPipelineBarrier2(commandBuffer, entityWarBarrier2);
 
         // Clear args (groupCountX/Y/Z + visibleCount) before entity_cull rewrites them.
         vkCmdFillBuffer(commandBuffer, entityArgsBuffer_, 0, sizeof(EntityDrawArgs), 0);
@@ -5412,9 +5483,14 @@ private:
         argsClearBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         argsClearBarrier.dstAccessMask =
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                             &argsClearBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 argsClearBarrier2{};
+        argsClearBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        argsClearBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        argsClearBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        argsClearBarrier2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        argsClearBarrier2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        cmdPipelineBarrier2(commandBuffer, argsClearBarrier2);
 
         // ---- Compute pass 1: simulate every particle in the SSBO ------------------
         // Runs on the same queue/family as graphics, before the render pass.
@@ -5445,9 +5521,15 @@ private:
         particleWarBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         particleWarBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
         particleWarBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(commandBuffer, particleConsumerStage,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                             &particleWarBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 particleWarBarrier2{};
+        particleWarBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        particleWarBarrier2.srcStageMask = useMeshParticles_ ? VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT
+                                                             : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+        particleWarBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        particleWarBarrier2.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        particleWarBarrier2.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        cmdPipelineBarrier2(commandBuffer, particleWarBarrier2);
 
         writeStageTimestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kStageParticleCompute,
                             false);
@@ -5466,9 +5548,15 @@ private:
         particleBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         particleBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         particleBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             particleConsumerStage, 0, 1,
-                             &particleBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 particleBarrier2{};
+        particleBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        particleBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        particleBarrier2.dstStageMask = useMeshParticles_ ? VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT
+                                                          : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+        particleBarrier2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        particleBarrier2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        cmdPipelineBarrier2(commandBuffer, particleBarrier2);
 
         // ---- Compute pass 2 (step 9): simulate the entityCount_ decorative entities -
         // entity_update.comp: pos += vel*dt, rot += rotSpeed*dt, bounce off the view
@@ -5496,9 +5584,14 @@ private:
         entityRawBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         entityRawBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         entityRawBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                             &entityRawBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 entityRawBarrier2{};
+        entityRawBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        entityRawBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        entityRawBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        entityRawBarrier2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        entityRawBarrier2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        cmdPipelineBarrier2(commandBuffer, entityRawBarrier2);
 
         // ---- Compute pass 3 (step 9): cull visible entities + write indirect args -
         // entity_cull.comp: 1 workgroup of 256 loops over all entityCount_ entities, appends
@@ -5526,9 +5619,14 @@ private:
         afterCullBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
                                          VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
                                          VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             0, 1, &afterCullBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 afterCullBarrier2{};
+        afterCullBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        afterCullBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        afterCullBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        afterCullBarrier2.srcAccessMask = afterCullBarrier.srcAccessMask;
+        afterCullBarrier2.dstAccessMask = afterCullBarrier.dstAccessMask;
+        cmdPipelineBarrier2(commandBuffer, afterCullBarrier2);
 
         VkBufferCopy visibleCountCopy{};
         visibleCountCopy.srcOffset = 0;
@@ -5567,9 +5665,14 @@ private:
         tlasInputBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         tlasInputBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         tlasInputBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-        vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                             0, 1, &tlasInputBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 tlasInputBarrier2{};
+        tlasInputBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        tlasInputBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        tlasInputBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        tlasInputBarrier2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        tlasInputBarrier2.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        cmdPipelineBarrier2(commandBuffer, tlasInputBarrier2);
 
         // ---- Ray tracing (step 6 + 9): rebuild this frame slot's TLAS from the ----
         // GPU-written instance buffer (6 + entityCount_ instances: 6 gameplay + K decorative).
@@ -5666,10 +5769,14 @@ private:
         tlasBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         tlasBarrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
         tlasBarrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-        vkCmdPipelineBarrier(commandBuffer,
-                             VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
-                             &tlasBarrier, 0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 tlasBarrier2{};
+        tlasBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        tlasBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        tlasBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        tlasBarrier2.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        tlasBarrier2.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        cmdPipelineBarrier2(commandBuffer, tlasBarrier2);
 
         // Step 8: the worker secondaries were dispatched before this primary
         // recording started, so they record in parallel with the compute + TLAS
@@ -5681,25 +5788,49 @@ private:
         writeStageTimestamp(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kStageFragment, false);
         writeStageTimestamp(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, kStageMesh, false);
 
-        VkRenderPassBeginInfo renderPassInfo{};
-        renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        renderPassInfo.renderPass = renderPass_;
-        renderPassInfo.framebuffer = swapchainFramebuffers_[imageIndex];
-        renderPassInfo.renderArea.offset = {0, 0};
-        renderPassInfo.renderArea.extent = swapchainExtent_;
+        // Step 14: dynamic rendering - use vkCmdBeginRendering / vkCmdEndRendering
+        // First, transition swapchain image from UNDEFINED to COLOR_ATTACHMENT_OPTIMAL
+        // Step 14: synchronization2 - use VkImageMemoryBarrier2
+        VkImageMemoryBarrier2 imageBarrier2{};
+        imageBarrier2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        imageBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        imageBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        imageBarrier2.srcAccessMask = 0;
+        imageBarrier2.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        imageBarrier2.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        imageBarrier2.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        imageBarrier2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        imageBarrier2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        imageBarrier2.image = swapchainImages_[imageIndex];
+        imageBarrier2.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        imageBarrier2.subresourceRange.baseMipLevel = 0;
+        imageBarrier2.subresourceRange.levelCount = 1;
+        imageBarrier2.subresourceRange.baseArrayLayer = 0;
+        imageBarrier2.subresourceRange.layerCount = 1;
+        cmdPipelineBarrier2(commandBuffer, imageBarrier2);
 
-        VkClearValue clearColor{};
-        clearColor.color = {{0.03f, 0.03f, 0.05f, 1.0f}};
-        renderPassInfo.clearValueCount = 1;
-        renderPassInfo.pClearValues = &clearColor;
+        VkRenderingAttachmentInfo colorAttachment{};
+        colorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        colorAttachment.imageView = swapchainImageViews_[imageIndex];
+        colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        colorAttachment.clearValue.color = {{0.03f, 0.03f, 0.05f, 1.0f}};
+
+        VkRenderingInfo renderingInfo{};
+        renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        renderingInfo.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        renderingInfo.renderArea = {{0, 0}, swapchainExtent_};
+        renderingInfo.layerCount = 1;
+        renderingInfo.colorAttachmentCount = 1;
+        renderingInfo.pColorAttachments = &colorAttachment;
 
         // All draw commands live in the two worker secondary command buffers:
         //   secondary[0] = RT background + entities[0..2]
         //   secondary[1] = entities[3..5] + particle task/mesh draw
         // Execution order preserves the original background -> sprites -> particles
         // order and the additive blend result.
-        vkCmdBeginRenderPass(commandBuffer, &renderPassInfo,
-                             VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        vkCmdBeginRendering(commandBuffer, &renderingInfo);
         std::array<VkCommandBuffer, kRecordingWorkerCount> secondaries{};
         for (uint32_t w = 0; w < kRecordingWorkerCount; ++w) {
             secondaries[w] = recordingWorkers_[w].secondary[frameIndex];
@@ -5707,10 +5838,30 @@ private:
         vkCmdExecuteCommands(commandBuffer,
                              static_cast<uint32_t>(secondaries.size()),
                              secondaries.data());
-        vkCmdEndRenderPass(commandBuffer);
+        vkCmdEndRendering(commandBuffer);
+
+        // Transition swapchain image from COLOR_ATTACHMENT_OPTIMAL to PRESENT_SRC_KHR
+        // Step 14: synchronization2 - use VkImageMemoryBarrier2
+        VkImageMemoryBarrier2 presentImageBarrier2{};
+        presentImageBarrier2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        presentImageBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        presentImageBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+        presentImageBarrier2.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        presentImageBarrier2.dstAccessMask = 0;
+        presentImageBarrier2.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        presentImageBarrier2.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        presentImageBarrier2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        presentImageBarrier2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        presentImageBarrier2.image = swapchainImages_[imageIndex];
+        presentImageBarrier2.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        presentImageBarrier2.subresourceRange.baseMipLevel = 0;
+        presentImageBarrier2.subresourceRange.levelCount = 1;
+        presentImageBarrier2.subresourceRange.baseArrayLayer = 0;
+        presentImageBarrier2.subresourceRange.layerCount = 1;
+        cmdPipelineBarrier2(commandBuffer, presentImageBarrier2);
 
         writeStageTimestamp(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kStageFragment, true);
-        writeStageTimestamp(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, kStageMesh, true);
+        writeStageTimestamp(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, kStageMesh, true);
 
         // Diagnostic: copy the args buffer after the entity draw to verify whether
         // the indirect args are still intact (catches cross-frame clobbering).
@@ -5720,16 +5871,21 @@ private:
             VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
             VK_ACCESS_SHADER_WRITE_BIT;
         postDrawBarrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(commandBuffer,
-                             VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
-                                 VK_PIPELINE_STAGE_TASK_SHADER_BIT_EXT |
-                                 VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT |
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &postDrawBarrier,
-                             0, nullptr, 0, nullptr);
+        // Step 14: synchronization2
+        VkMemoryBarrier2 postDrawBarrier2{};
+        postDrawBarrier2.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        postDrawBarrier2.srcStageMask =
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        postDrawBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        postDrawBarrier2.srcAccessMask = postDrawBarrier.srcAccessMask;
+        postDrawBarrier2.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        cmdPipelineBarrier2(commandBuffer, postDrawBarrier2);
 
 
-        check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
+        check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer");
     }
 
     // Step 9 + 10: acquire -> submit -> present with fences + timeline semaphore signal.
@@ -5875,12 +6031,11 @@ private:
 
         createSwapchain();
         createImageViews();
-        createRenderPass();
+        // Step 14: no render pass / framebuffers (dynamic rendering)
         createGraphicsPipeline();
-        createBackgroundPipeline();  // ray-traced floor pipeline is tied to renderPass_
-        createParticlePipeline();    // particle pipeline is tied to renderPass_
-        createEntityPipeline();      // Step 9: entity task+mesh pipeline is tied to renderPass_
-        createFramebuffers();
+        createBackgroundPipeline();
+        createParticlePipeline();
+        createEntityPipeline();      // Step 9: entity task+mesh pipeline
         createRenderFinishedSemaphores();
 
         std::cout << "Swapchain recreated for " << width << "x" << height << ".\n";
@@ -6141,12 +6296,10 @@ private:
             return;
         }
 
-        for (VkFramebuffer framebuffer : swapchainFramebuffers_) {
-            vkDestroyFramebuffer(device_, framebuffer, nullptr);
-        }
-        swapchainFramebuffers_.clear();
+        // Step 14: no framebuffers to destroy (dynamic rendering)
+        // swapchainFramebuffers_ is empty
 
-        if (graphicsPipeline_ != VK_NULL_HANDLE) {
+        if (graphicsPipeline_ != VK_NULL_HANDLE) {
             vkDestroyPipeline(device_, graphicsPipeline_, nullptr);
             graphicsPipeline_ = VK_NULL_HANDLE;
         }
@@ -6178,12 +6331,9 @@ private:
             vkDestroyPipelineLayout(device_, backgroundPipelineLayout_, nullptr);
             backgroundPipelineLayout_ = VK_NULL_HANDLE;
         }
-        if (renderPass_ != VK_NULL_HANDLE) {
-            vkDestroyRenderPass(device_, renderPass_, nullptr);
-            renderPass_ = VK_NULL_HANDLE;
-        }
+        // Step 14: no render pass to destroy (dynamic rendering)
 
-        for (VkImageView imageView : swapchainImageViews_) {
+        for (VkImageView imageView : swapchainImageViews_) {
             vkDestroyImageView(device_, imageView, nullptr);
         }
         swapchainImageViews_.clear();
