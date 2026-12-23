@@ -5791,9 +5791,11 @@ private:
         // Step 14: dynamic rendering - use vkCmdBeginRendering / vkCmdEndRendering
         // First, transition swapchain image from UNDEFINED to COLOR_ATTACHMENT_OPTIMAL
         // Step 14: synchronization2 - use VkImageMemoryBarrier2
+        // srcStageMask includes COLOR_ATTACHMENT_OUTPUT to synchronize with the semaphore wait
+        // from vkAcquireNextImageKHR (which waits at VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT).
         VkImageMemoryBarrier2 imageBarrier2{};
         imageBarrier2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        imageBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        imageBarrier2.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         imageBarrier2.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         imageBarrier2.srcAccessMask = 0;
         imageBarrier2.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
