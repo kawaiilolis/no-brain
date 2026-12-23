@@ -22,9 +22,9 @@ GPU ghi**, **TLAS incremental update + timeline semaphore + pipeline cache + mem
 `--no-vsync`**, **RT soft shadows / reflections + cờ scale runtime + profiling CPU/GPU từng stage**,
 **RT LOD / decimation cho mass entities**, **block sub-allocator + `VK_EXT_memory_budget` + phát
 hiện lệch tải worker**, **dynamic rendering + synchronization2** (Vulkan 1.3) và **reflection
-decimation** cho phản chiếu sàn. Tài liệu chia làm hai phần: **Hướng dẫn sử dụng** (môi trường,
-build/chạy, cờ dòng lệnh) và **Nhật ký phát triển** (từng bước triển khai, phần mở rộng, chi tiết kỹ
-thuật và hiệu năng).
+decimation** cho phản chiếu sàn và **vòng chơi gameplay** (HP, đạn, thắng/thua). Tài liệu chia làm
+hai phần: **Hướng dẫn sử dụng** (môi trường, build/chạy, cờ dòng lệnh) và **Nhật ký phát triển**
+(từng bước triển khai, phần mở rộng, chi tiết kỹ thuật và hiệu năng).
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -66,6 +66,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
   - [Mở rộng 17 - Step 13b (partial): Worker Balance Detection + Descriptor Buffer Extension Probe](#mở-rộng-17---step-13b-partial-worker-balance-detection--descriptor-buffer-extension-probe)
   - [Mở rộng 18 - Step 14: Dynamic Rendering + Synchronization2](#mở-rộng-18---step-14-dynamic-rendering--synchronization2)
   - [Mở rộng 19 - Step 15: Reflection Decimation (Floor RT Reflections)](#mở-rộng-19---step-15-reflection-decimation-floor-rt-reflections)
+  - [Mở rộng 20 - Step 16: Gameplay loop + HP + win/lose + bullet system](#mở-rộng-20---step-16-gameplay-loop--hp--winlose--bullet-system)
 - [Ghi chú khi chuyển sang Visual Studio 2022](#ghi-chú-khi-chuyển-sang-visual-studio-2022)
 - [Lỗi thường gặp](#lỗi-thường-gặp)
 - [Phụ lục A — Các mốc phát triển (commit & tag)](#phụ-lục-a--các-mốc-phát-triển-commit--tag)
@@ -81,7 +82,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator + Step 11 RT soft shadows/reflections + scale flags + profiling + Step 12 RT LOD/decimation + Step 13a memory budget/sub-allocator + Step 13b worker imbalance detection/descriptor buffer extension + Step 14 dynamic rendering/synchronization2 + Step 15 reflection decimation, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator + Step 11 RT soft shadows/reflections + scale flags + profiling + Step 12 RT LOD/decimation + Step 13a memory budget/sub-allocator + Step 13b worker imbalance detection/descriptor buffer extension + Step 14 dynamic rendering/synchronization2 + Step 15 reflection decimation + Step 16 gameplay/HP/bullets, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
@@ -94,7 +95,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Mesh shader | Probe lúc khởi động: `VK_EXT_mesh_shader` có trên RX 7600 (API 1.4.367), `taskShader = 1`, `meshShader = 1`, `multiviewMeshShader = 1`, `primitiveFragmentShadingRateMeshShader = 1`, `meshShaderQueries = 0`; giới hạn: task 1024 invocation, payload 16384 B, task shared 32768 B, mesh 256 invocation, max output 256 đỉnh / 256 primitive / 8192 layer, output memory 32768 B; `vkCmdDrawMeshTasksEXT` load qua `vkGetDeviceProcAddr`; task/mesh SPIR-V compile `--target-env=vulkan1.2` (SPIR-V 1.5, `OpExecutionMode LocalSize`) |
 | Ghi command buffer đa luồng | 2 worker thread persistent, mỗi worker 1 `VkCommandPool` riêng trên graphics family 0 + 2 secondary command buffer (1/frame-in-flight); worker 0 record RT background + entities[0..2], worker 1 record entities[3..5] + particle task/mesh draw; main thread record primary (compute particle + MLP + TLAS) song song; primary dùng `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`, 1 `vkQueueSubmit`/frame; join worker trước khi destroy pool lúc cleanup, resize an toàn |
 | Hiệu năng | Compute dispatch particle ~0.003–0.004 ms/frame (GPU timestamp), MLP inference ~0.010 ms/batch 4 enemy (10 batch/s), 1280×720 ~120–121 FPS kể cả ray query + mesh shader + ghi đa luồng (120 frame: 0.990 s = 121.2 FPS; A/B 600 frame: mesh 5.002 s = 120.0 FPS vs legacy 4.996 s = 120.1 FPS; 3000 frame visual test: particle avg 0.004 ms, MLP avg 0.0094 ms, 25.078 s = 119.6 FPS); cửa sổ ghi song song trung bình ~0.33 ms/frame (gồm cả phần main thread record compute + TLAS) |
-| Điều khiển | `WASD` / phím mũi tên di chuyển player, `Esc` thoát; tốc độ tính theo `dt` (giây) |
+| Điều khiển | `WASD` / phím mũi tên di chuyển player, `Space` bắn đạn, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 
 ### Cấu trúc
 
@@ -134,7 +135,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 19 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
+    ├── main.cpp            # toàn bộ 10 bước + 20 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, fsmNextState/setEnemyState/updateEnemyBehavior/updateEnemy (FSM)
     ├── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
@@ -161,6 +162,7 @@ run.bat --rt-lod-threshold 0     :: ngưỡng screen-area pixel^2 (0 = count-bas
 run.bat --rt-decimation 1        :: pixel decimation decorative (1,2,4,8,16)
 run.bat --descriptor-buffer     :: bật VK_EXT_descriptor_buffer (extension + feature; chưa dùng API - xem Mở rộng 17)
 run.bat --reflection-decimation 2 :: giảm mật độ tia phản chiếu sàn: 1 (mặc định), 2 (checkerboard), 4 (2x2 block)
+run.bat --survive-time 5         :: rút ngắn mốc thắng để test win nhanh (mặc định 60 s); các cờ gameplay xem bảng cờ
 run.bat --help                   :: in các tuỳ chọn
 ```
 
@@ -172,6 +174,7 @@ run.bat --help                   :: in các tuỳ chọn
 | `S` / `↓` | Di chuyển xuống |
 | `A` / `←` | Di chuyển sang trái |
 | `D` / `→` | Di chuyển sang phải |
+| `Space` | Bắn đạn theo hướng di chuyển gần nhất |
 | `Esc` | Thoát chương trình |
 
 Giữ `W` + `D` (hoặc hai phím bất kỳ vuông góc) sẽ đi chéo, tốc độ được chuẩn hóa để không
@@ -194,9 +197,10 @@ quay về `Patrol`. Mặc định (Mở rộng 10), quyết định trạng thá
 đưa ra ~10 lần/giây: console in `[MLP] t=...s enemy[i]: MLP action=... p=[...] conf=... |
 FSM ref=... (agree) dist=... stateTimeNorm=... | state Old -> New` cho từng enemy mỗi batch,
 và tổng kết `MLP summary: ...` khi thoát. Chạy `--fsm` để dùng FSM C++ thuần (giống bước 4–6):
-khi đó log là `[FSM] enemy[i]: Old -> New (dist=...)`. Ở cả hai chế độ, `Hit:
-player-enemy[i]` được in khi AABB của player chồng lấn enemy (chỉ in lúc bắt đầu va chạm).
-Bước này **chưa có phản ứng va chạm** (không đẩy nhau, không mất máu) — chỉ phát hiện và log.
+khi đó log là `[FSM] enemy[i]: Old -> New (dist=...)`. Từ Step 16 (Mở rộng 20), va chạm có
+phản ứng thật thay cho log `Hit: player-enemy[i]` của bước 6: enemy đang `Attack` chạm player
+→ mất HP và bất tử 1 s; `Space` bắn đạn trừ HP enemy; enemy hết HP thì chết rồi hồi sinh;
+player hết HP → thua, sống đủ thời gian → thắng.
 
 Nền màn hình luôn có **16384 particle** (Mở rộng 8): 60% plasma xanh bị hút xoáy về phía
 player rồi "bị hấp thụ" để hồi sinh ở chỗ khác, 40% ember cam trôi tự do; khi enemy ở trạng
@@ -261,6 +265,14 @@ cmake --build build
 | `--rt-decimation N` | lũy thừa 2, 1..16 | 1 | Pixel decimation cho RT của decorative entity |
 | `--descriptor-buffer` | — | tắt | (experimental) Bật `VK_EXT_descriptor_buffer` (extension + feature; usage deferred) |
 | `--reflection-decimation N` | 1 / 2 / 4 | 1 | Giảm mật độ tia phản chiếu sàn: 1 = full, 2 = checkerboard (50%), 4 = 2×2 block (25%) |
+| `--player-hp N` | 1..10 | 3 | HP của player |
+| `--enemy-hp N` | 1..10 | 3 | HP mỗi enemy |
+| `--invuln-time S` | 0..5 s | 1 | Bất tử sau khi trúng đòn (được lưu; logic sát thương hiện dùng mốc 1 s) |
+| `--respawn-time S` | 0..10 s | 3 | Thời gian enemy chết chờ hồi sinh |
+| `--fire-cooldown S` | 0.05..2 s | 0.25 | Cooldown giữa 2 viên đạn |
+| `--bullet-speed V` | 0.5..20 unit/s | 4 | Tốc độ đạn |
+| `--bullet-life S` | 0.1..10 s | 2 | Tuổi thọ đạn |
+| `--survive-time S` | 1..300 s | 60 | Sống sót đủ lâu để thắng |
 | `--help`, `-h` | — | — | In các tuỳ chọn |
 
 ---
@@ -268,7 +280,7 @@ cmake --build build
 ## Nhật ký phát triển
 
 Nhật ký dưới đây ghi lại từng bước phát triển theo đúng thứ tự thực hiện: 10 bước dựng nền, sau đó là
-các phần mở rộng (Mở rộng 1–19). Mỗi mục ghi lại thay đổi chính, mã nguồn/shader liên quan, bảng kiểm
+các phần mở rộng (Mở rộng 1–20). Mỗi mục ghi lại thay đổi chính, mã nguồn/shader liên quan, bảng kiểm
 chứng và số đo hiệu năng tại thời điểm làm.
 
 ### Bước 1 — Môi trường và `vulkaninfo`
@@ -2666,6 +2678,72 @@ Bước này thêm **reflection decimation** cho phản chiếu sàn (floor refl
 
 ---
 
+### Mở rộng 20 - Step 16: Gameplay loop + HP + win/lose + bullet system
+
+Bước này biến demo di chuyển thành một vòng chơi có luật hẳn hoi: bắn đạn, máu (HP), enemy chết/hồi sinh, điều kiện thắng/thua. Logic thuần C++ nằm trong `src/game.h` / `src/game.cpp`; phần Vulkan chỉ thêm render đạn và truyền tham số.
+
+#### 1. Bullet system
+- **Pool cố định 32 viên** (`kMaxBullets`), mỗi viên là `Bullet { pos, vel, life, active, baseScale }`; hết slot thì thôi (không cấp phát động).
+- Bắn bằng **`Space`** theo hướng input gần nhất (`lastInputDir`, mặc định sang phải); cooldown, tốc độ, tuổi thọ đạn chỉnh được qua cờ (bảng dưới).
+- `updateBullets()` tích phân vị trí, trừ `life`; đạn hết hạn hoặc ra khỏi màn hình thì despawn.
+- `processBulletCollisions()`: AABB đạn–enemy → `enemy.hp -= 1`, đạn biến mất (1 đạn chỉ trúng 1 enemy).
+- **Vẽ** bằng sprite pipeline sẵn có: tint vàng, texture slot 0, scale 0.12 qua `bulletModelMatrix()`; đạn **không nằm trong TLAS** nên không đổ bóng/không phản chiếu (đúng thiết kế).
+
+#### 2. HP + combat
+- Player HP mặc định 3 (`--player-hp`, 1..10), enemy HP mặc định 3 (`--enemy-hp`, 1..10).
+- Enemy ở trạng thái `Attack` chạm player → player mất 1 HP và **bất tử 1 s** (`--invuln-time` 0..5 s được lưu vào cấu hình; logic sát thương hiện dùng mốc 1 s cố định).
+- Enemy hết HP → `EnemyState::Dead`: `scale = 0` (tàng hình, không đổ bóng), chờ `--respawn-time` (mặc định 3 s) rồi hồi sinh tại `home` với HP đầy, về `Idle`. Log `[Enemy] enemy[i] dead -> respawn in 3s` / `respawned`.
+- Va chạm player–enemy giờ gây sát thương thật; log `Hit: player-enemy[i]` của bước 6 được thay bằng hệ damage này.
+
+#### 3. Win/Lose
+- `GameState { Playing, Won, Lost }`.
+- Player HP ≤ 0 → `Lost`; sống sót ≥ `--survive-time` (mặc định 60 s, 1..300) → `Won`.
+- Khi `Won`/`Lost`: gameplay đóng băng (Esc vẫn thoát được), log `[Game] WON ...` / `[Game] LOST ...`; tiến độ in mỗi 10 s (`[Game] Survived N / 60 seconds`).
+
+#### 4. Cờ mới (8 cờ gameplay)
+| Cờ | Giá trị | Mặc định | Ý nghĩa |
+|---|---|---|---|
+| `--player-hp N` | 1..10 | 3 | HP của player |
+| `--enemy-hp N` | 1..10 | 3 | HP mỗi enemy |
+| `--invuln-time S` | 0..5 s | 1 | Thời gian bất tử sau khi trúng đòn (được lưu, logic hiện dùng 1 s) |
+| `--respawn-time S` | 0..10 s | 3 | Thời gian enemy chết chờ hồi sinh |
+| `--fire-cooldown S` | 0.05..2 s | 0.25 | Cooldown giữa 2 viên đạn |
+| `--bullet-speed V` | 0.5..20 unit/s | 4 | Tốc độ đạn |
+| `--bullet-life S` | 0.1..10 s | 2 | Tuổi thọ đạn |
+| `--survive-time S` | 1..300 s | 60 | Sống sót đủ lâu để thắng |
+
+Lưu ý: `--help` hiện chưa liệt kê 8 cờ này (in từ danh sách cũ trong `main()`).
+
+#### 5. Kết quả kiểm chứng
+| Test | Kết quả |
+|---|---|
+| `build.bat` | 0 warning, 0 error |
+| `run.bat --frames 120 --no-vsync` | 0 validation, ~470 FPS |
+| `--reflections --rt-samples 8` | 0 validation, ~239 FPS |
+| `--entity-count 65536` | 0 validation, ~206 FPS |
+| `--fsm` | 0 validation, ~472 FPS |
+| `--descriptor-buffer` | 0 validation, ~466 FPS |
+| `--tlas-rebuild` | 0 validation, ~426 FPS |
+| Win test `--survive-time 5` (3000 frame) | log `[Game] WON - Survived 5 seconds!`, 0 validation, ~583 FPS |
+| Sync / Best Practices validation | 0 VUID, 0 SYNC-HAZARD, 0 WRITE_AFTER_READ; Best Practices chỉ gợi ý sub-allocation (như cũ) |
+
+#### 6. Hiệu năng (RX 7600, 4096 entity, 60 frame, `--no-vsync`)
+| Cấu hình | GPU tổng | FPS |
+|---|---|---|
+| Mặc định | 1.41 ms | ~465 |
+| `--reflections --rt-samples 8` | 3.42 ms | ~293 |
+| `--entity-count 65536 --reflections` | 7.24 ms | ~138 |
+| Tất cả cờ kết hợp | 7.24 ms | ~138 |
+
+#### 7. File thay đổi (Step 16)
+- **Sửa**: `src/game.h` (thêm `Bullet`, `GameState`, `EnemyState::Dead`, trường HP/invuln/lastInputDir, khai báo hàm)
+- **Sửa**: `src/game.cpp` (logic đạn, sát thương, hồi sinh, thắng/thua)
+- **Sửa**: `src/main.cpp` (8 cờ mới, tham số constructor, cập nhật `updateGame`, render đạn, `bulletModelMatrix`)
+- **Sửa**: `README.md` (nội dung này)
+- Không đụng shader nào trong Step 16.
+
+---
+
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
 Project này không phụ thuộc MSYS2 ở mức source/CMake:
@@ -2741,4 +2819,6 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `d95cdff` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Dynamic rendering + Synchronization2 (Vulkan 1.3) |
 | `e594a60` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Sync2 barrier fix for swapchain transition (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT) |
 | `98b6e1e` | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation cho phản chiếu sàn (`--reflection-decimation`) |
+| `eca15fc` | `step16-gameplay-hp-bullets-clean` | Mở rộng 20 | Gameplay loop: HP, đạn, enemy chết/hồi sinh, thắng/thua |
+
 
