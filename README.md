@@ -21,9 +21,10 @@ Sau đó project tiếp tục được nâng cấp qua nhiều bước nữa: **
 GPU ghi**, **TLAS incremental update + timeline semaphore + pipeline cache + memory tracker +
 `--no-vsync`**, **RT soft shadows / reflections + cờ scale runtime + profiling CPU/GPU từng stage**,
 **RT LOD / decimation cho mass entities**, **block sub-allocator + `VK_EXT_memory_budget` + phát
-hiện lệch tải worker**, và cuối cùng là **dynamic rendering + synchronization2** (Vulkan 1.3). Tài
-liệu chia làm hai phần: **Hướng dẫn sử dụng** (môi trường, build/chạy, cờ dòng lệnh) và **Nhật ký
-phát triển** (từng bước triển khai, phần mở rộng, chi tiết kỹ thuật và hiệu năng).
+hiện lệch tải worker**, **dynamic rendering + synchronization2** (Vulkan 1.3) và **reflection
+decimation** cho phản chiếu sàn. Tài liệu chia làm hai phần: **Hướng dẫn sử dụng** (môi trường,
+build/chạy, cờ dòng lệnh) và **Nhật ký phát triển** (từng bước triển khai, phần mở rộng, chi tiết kỹ
+thuật và hiệu năng).
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
 Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở được bằng VS2022 sau này.
@@ -64,6 +65,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
   - [Mở rộng 16 - Step 13a: Memory Budget + Sub-allocator](#mở-rộng-16---step-13a-memory-budget--sub-allocator)
   - [Mở rộng 17 - Step 13b (partial): Worker Balance Detection + Descriptor Buffer Extension Probe](#mở-rộng-17---step-13b-partial-worker-balance-detection--descriptor-buffer-extension-probe)
   - [Mở rộng 18 - Step 14: Dynamic Rendering + Synchronization2](#mở-rộng-18---step-14-dynamic-rendering--synchronization2)
+  - [Mở rộng 19 - Step 15: Reflection Decimation (Floor RT Reflections)](#mở-rộng-19---step-15-reflection-decimation-floor-rt-reflections)
 - [Ghi chú khi chuyển sang Visual Studio 2022](#ghi-chú-khi-chuyển-sang-visual-studio-2022)
 - [Lỗi thường gặp](#lỗi-thường-gặp)
 - [Phụ lục A — Các mốc phát triển (commit & tag)](#phụ-lục-a--các-mốc-phát-triển-commit--tag)
@@ -79,7 +81,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator + Step 11 RT soft shadows/reflections + scale flags + profiling + Step 12 RT LOD/decimation + Step 13a memory budget/sub-allocator + Step 13b worker imbalance detection/descriptor buffer extension + Step 14 dynamic rendering/synchronization2, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator + Step 11 RT soft shadows/reflections + scale flags + profiling + Step 12 RT LOD/decimation + Step 13a memory budget/sub-allocator + Step 13b worker imbalance detection/descriptor buffer extension + Step 14 dynamic rendering/synchronization2 + Step 15 reflection decimation, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
@@ -132,7 +134,7 @@ vulkan_and_game/
 ├── third_party/
 │   └── stb_image.h         # load PNG/JPG (public domain)
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 18 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
+    ├── main.cpp            # toàn bộ 10 bước + 19 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, fsmNextState/setEnemyState/updateEnemyBehavior/updateEnemy (FSM)
     ├── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
@@ -158,6 +160,7 @@ run.bat --rt-entity-lod 512      :: max entity decorative full RT (0 = all, mặ
 run.bat --rt-lod-threshold 0     :: ngưỡng screen-area pixel^2 (0 = count-based)
 run.bat --rt-decimation 1        :: pixel decimation decorative (1,2,4,8,16)
 run.bat --descriptor-buffer     :: bật VK_EXT_descriptor_buffer (extension + feature; chưa dùng API - xem Mở rộng 17)
+run.bat --reflection-decimation 2 :: giảm mật độ tia phản chiếu sàn: 1 (mặc định), 2 (checkerboard), 4 (2x2 block)
 run.bat --help                   :: in các tuỳ chọn
 ```
 
@@ -257,6 +260,7 @@ cmake --build build
 | `--rt-lod-threshold F` | float ≥ 0 (px²) | 0 | Ngưỡng screen-area để full RT (0 = theo số lượng) |
 | `--rt-decimation N` | lũy thừa 2, 1..16 | 1 | Pixel decimation cho RT của decorative entity |
 | `--descriptor-buffer` | — | tắt | (experimental) Bật `VK_EXT_descriptor_buffer` (extension + feature; usage deferred) |
+| `--reflection-decimation N` | 1 / 2 / 4 | 1 | Giảm mật độ tia phản chiếu sàn: 1 = full, 2 = checkerboard (50%), 4 = 2×2 block (25%) |
 | `--help`, `-h` | — | — | In các tuỳ chọn |
 
 ---
@@ -264,7 +268,7 @@ cmake --build build
 ## Nhật ký phát triển
 
 Nhật ký dưới đây ghi lại từng bước phát triển theo đúng thứ tự thực hiện: 10 bước dựng nền, sau đó là
-các phần mở rộng (Mở rộng 1–18). Mỗi mục ghi lại thay đổi chính, mã nguồn/shader liên quan, bảng kiểm
+các phần mở rộng (Mở rộng 1–19). Mỗi mục ghi lại thay đổi chính, mã nguồn/shader liên quan, bảng kiểm
 chứng và số đo hiệu năng tại thời điểm làm.
 
 ### Bước 1 — Môi trường và `vulkaninfo`
@@ -2601,17 +2605,17 @@ Bước này chuyển đổi toàn bộ pipeline từ render pass truyền thố
 
 ---
 
-## Mở rộng 19 - Step 15: Reflection Decimation (Floor RT Reflections)
+### Mở rộng 19 - Step 15: Reflection Decimation (Floor RT Reflections)
 
 Bước này thêm **reflection decimation** cho phản chiếu sàn (floor reflections) trong `background.frag` để giảm tải RT ray query khi bật `--reflections`.
 
-### 1. Kiến trúc
+#### 1. Kiến trúc
 - **Cờ mới**: `--reflection-decimation N` với `N ∈ {1, 2, 4}` (mặc định 1 = full resolution).
 - **Tham số truyền qua UBO**: `CameraUBO::reflParams.x` (vec4 mới ở offset 96).
 - **Phạm vi**: Chỉ decimate **floor reflection rays** trong `background.frag`. Shadow rays (rt-samples) và entity/sprite reflections **không bị ảnh hưởng**.
 - **Shader**: `background.frag` - thêm logic checkerboard (N=2) và 2x2 block (N=4) pattern ổn định theo frame.
 
-### 2. Chiến lược Decimation
+#### 2. Chiến lược Decimation
 | N | Pattern | Tỷ lệ ray trace | Mô tả |
 |---|---|---|---|
 | 1 | Full | 100% | Mặc định, mọi pixel trace reflection |
@@ -2622,32 +2626,32 @@ Bước này thêm **reflection decimation** cho phản chiếu sàn (floor refl
 
 **Lý do chọn checkerboard cho N=2**: Pattern ổn định theo frame (không flicker), phân bố đều, dễ implement. Block 2×2 cho N=4 đơn giản hơn nhưng có thể thấy blocky ở góc nhìn gần.
 
-### 3. Kết quả Profiling (RX 7600, 4096 entities, 180 frames, `--no-vsync`)
+#### 3. Kết quả Profiling (RX 7600, 4096 entities, 180 frames, `--no-vsync`)
 
-#### Baseline: `--reflections --rt-samples 8` (full reflection)
+##### Baseline: `--reflections --rt-samples 8` (full reflection)
 | Config | fragment_rt avg | GPU total | FPS wall | Speedup |
 |---|---|---|---|---|
 | N=1 (baseline) | 3.346 ms | 3.362 ms | 257.1 | 1.00× |
 | N=2 (checkerboard) | 3.317 ms | 3.334 ms | 259.4 | ~1.01× |
 | N=4 (2×2 block) | 3.253 ms | 3.269 ms | 261.0 | ~1.03× |
 
-#### With `--rt-samples 4` (1 reflection ray/pixel, shadows 4 rays)
+##### With `--rt-samples 4` (1 reflection ray/pixel, shadows 4 rays)
 | Config | fragment_rt avg | GPU total | FPS wall | Speedup |
 |---|---|---|---|---|
 | N=1 (baseline) | 2.071 ms | 2.098 ms | ~477 | 1.00× |
 | N=2 (checkerboard) | 1.971 ms | 1.996 ms | ~501 | ~1.05× |
 | N=4 (2×2 block) | 1.840 ms | 1.867 ms | ~536 | ~1.12× |
 
-#### High Entity Count: `--entity-count 65536 --reflections --rt-samples 8 --reflection-decimation 4`
+##### High Entity Count: `--entity-count 65536 --reflections --rt-samples 8 --reflection-decimation 4`
 - fragment_rt: **7.776 ms** (baseline N=1) → **~3.25 ms** (N=4, ước lượng từ sample)
 - 0 validation error, chạy ổn định 60 frames.
 
-### 4. Phân tích & Trade-offs
+#### 4. Phân tích & Trade-offs
 - **Branch divergence**: Với `--rt-samples 8` (3 reflection rays/pixel), branch divergence trong warp làm giảm lợi ích decimation (warp thực thi cả 2 nhánh). Lợi ích rõ rệt hơn ở `--rt-samples 4` (chỉ 1 reflection ray).
 - **Chất lượng hình ảnh**: N=2 (checkerboard) gần như không nhận thấy artifact. N=4 có thể thấy blocky 2×2 ở góc nhìn gần sàn, nhưng chấp nhận được cho hiệu năng.
 - **Không ảnh hưởng**: Shadow rays (rt-samples), entity RT (entity.frag), particle, MLP, mesh shader, worker threads, sub-allocator, memory budget, dynamic rendering, sync2.
 
-### 5. Validation
+#### 5. Validation
 - ✅ `build.bat`: 0 warning, 0 error
 - ✅ Standard validation (0 WARNING/ERROR)
 - ✅ Best Practices validation (chỉ cảnh báo sub-allocation nhỏ, unrelated)
@@ -2655,7 +2659,7 @@ Bước này thêm **reflection decimation** cho phản chiếu sàn (floor refl
 - ✅ Resize test: sạch
 - ✅ Tất cả cờ cũ hoạt động: `--entity-count 65536`, `--fsm`, `--legacy-particles`, `--tlas-rebuild`, `--descriptor-buffer`, `--no-vsync`, `--rt-entity-lod`, `--rt-lod-threshold`, `--rt-decimation`
 
-### 6. File mới/thay đổi (Step 15)
+#### 6. File mới/thay đổi (Step 15)
 - **Sửa**: `src/main.cpp` (flag `--reflection-decimation`, UBO `reflParams`, probe + log)
 - **Sửa**: `shaders/background.frag` (decimation logic checkerboard/block, fallback)
 - **Sửa**: `README.md` (nội dung này)
@@ -2736,5 +2740,5 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `98824e1` | — | — | Dọn dẹp: bỏ probe files khỏi tracking, ignore `vk_probe_*` và `*.exe` |
 | `d95cdff` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Dynamic rendering + Synchronization2 (Vulkan 1.3) |
 | `e594a60` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Sync2 barrier fix for swapchain transition (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT) |
-| *(pending)* | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation (floor RT reflections) |
+| `98b6e1e` | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation cho phản chiếu sàn (`--reflection-decimation`) |
 
