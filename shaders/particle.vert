@@ -16,7 +16,8 @@ struct Particle {
 
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
-    vec4 light;  // orbiting RT light (unused here, keeps the 80-byte block layout)
+    vec4 light;  // orbiting RT light (unused here)
+    vec4 rtParams;  // RT parameters (unused here, keeps the 96-byte block layout)
 } camera;
 
 layout(std430, set = 0, binding = 2) readonly buffer ParticleBuffer {

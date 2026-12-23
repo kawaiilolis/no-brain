@@ -98,6 +98,10 @@ run.bat --fsm                   :: tắt MLP, dùng FSM C++ thuần (so sánh / 
 run.bat --legacy-particles      :: dùng pipeline particle.vert instanced cũ thay cho task+mesh (A/B, fallback)
 run.bat --no-vsync              :: tắt vsync, dùng present mode IMMEDIATE/MAILBOX (FPS không bị khóa 60)
 run.bat --tlas-rebuild          :: ép buộc TLAS full rebuild mỗi frame (so sánh UPDATE vs BUILD mode)
+run.bat --rt-samples 4          :: số tia bóng mỗi pixel RT: 1 (baseline A/B), 2, 4 (mặc định), 8 (bóng mềm)
+run.bat --reflections           :: bật phản chiếu RT trên sàn z = 0 (background.frag)
+run.bat --entity-count 16384    :: số entity trang trí GPU-driven (bội số 64, mặc định 4096)
+run.bat --particle-count 65536  :: số particle (bội số 64, mặc định 16384)
 run.bat --help                  :: in các tuỳ chọn
 ```
 
@@ -2154,6 +2158,157 @@ Không phá vỡ SSBO particle/entity/TLAS instance hiện có.
 - **Timeline semaphore**: `timelineSemaphore_` (1 per app, signaled mỗi frame)
 - **Pipeline cache**: `pipelineCache_`, file `pipeline.cache` cạnh exe
 - **Memory tracker**: `totalDeviceAllocated_`, `totalHostAllocated_` (log lúc exit)
+
+---
+
+## Mở rộng 14 — Step 11: Probe-first + RT soft shadows/reflections + scale flag + profiling CPU/GPU
+
+Bước này nâng ray tracing từ 1 tia bóng/pixel cố định thành **bóng mềm N tia/pixel** (`--rt-samples`), thêm **phản chiếu trên sàn** (`--reflections`), đưa số entity/particle về **runtime** (`--entity-count`, `--particle-count`), sửa timeline semaphore thành **signal-only**, làm rõ điều kiện **BUILD/UPDATE** của TLAS, và bổ sung **profiling GPU từng stage + CPU từng phase** để giải thích headroom của `--no-vsync`.
+
+### Probe Step 11 (bắt buộc trước khi sửa code)
+
+1. **Đo baseline Step 10** (`HEAD = 8b1e4ba`, `--no-vsync --frames 180/240`, binary có gắn timestamp CPU tạm ngoài repo `%TEMP%\opencode\step11_probe_proj`):
+   - 1106–1219 FPS (1 tia bóng/pixel, không reflection), GPU render pass chỉ **~0.41–0.42 ms**.
+   - CPU frame ~0.82–0.85 ms, trong đó `vkQueuePresentKHR` **~0.54–0.70 ms**, record ~0.10–0.14 ms, acquire ~0.04–0.05 ms, submit ~0.05–0.13 ms → bottleneck nằm ở **đường CPU submit/present + back-pressure swapchain**, GPU còn dư địa lớn. Đây là lý do phải profiling CPU/GPU trước khi thêm chi phí RT.
+2. **Thuộc tính TLAS/RT** trên RX 7600 (`vk_probe_step11.cpp`):
+   - `maxInstanceCount = 16,777,216`, `minAccelerationStructureScratchOffsetAlignment = 256` (khớp scratch alignment đang dùng) → đủ chỗ cho `6 + K` instance tới `K = 262,144`.
+   - `timestampValidBits = 64`, `timestampPeriod = 10 ns/tick`.
+3. **`VK_EXT_descriptor_buffer`**: **có sẵn** trên driver (`extension available = 1`, `descriptorBuffer = 1`, `combinedImageSamplerDescriptorSingleArray = 1`, `maxSamplerDescriptorBufferRange = maxResourceDescriptorBufferRange = 4294967295`). Bước này **chỉ probe + log lúc khởi động** (`VK_EXT_descriptor_buffer (log only) = available (feature=1, not enabled/used)`), không chuyển descriptor set/pool sang descriptor buffer.
+4. **Kết quả**: đủ điều kiện triển khai; baseline xác nhận phải giữ `--rt-samples 1` làm A/B 1 tia/pixel và phải đo cả CPU lẫn GPU để không kết luận sai bottleneck.
+
+### 1. RT soft shadows (`--rt-samples N`)
+
+- `CameraUBO` tăng **80 → 96 byte**: thêm `vec4 rtParams` (x = số tia bóng, y = reflections 0/1, z = bán kính đĩa đèn `0.16`, w = simulation time). Cả 8 shader dùng `CameraUBO` được cập nhật layout 96 byte (`background.vert/frag`, `sprite.vert/frag`, `entity.mesh/frag`, `particle.vert/mesh`).
+- Cờ `--rt-samples N` nhận **1 / 2 / 4 / 8** (mặc định **4**); giá trị khác báo lỗi và thoát.
+- `shadowVisibility()` (giống nhau trong `background.frag`, `sprite.frag`, `entity.frag`):
+  - Mỗi pixel bắn N tia trong mặt phẳng `z = 0` tới N mẫu trên **đĩa đèn** bán kính `kLightDiskRadius = 0.16` quanh tâm đèn quay quanh.
+  - Mẫu kiểu golden-angle: `theta = i * 2.399963 + pixelHash * 2π`, bán kính `sqrt((i + 0.5) / N)`; `pixelHash = hash12(gl_FragCoord.xy)` cố định theo pixel (không noise theo thời gian → không nhấp nháy).
+  - Mỗi tia vẫn dùng `gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT | gl_RayFlagsTerminateOnFirstHitEXT`, `tMax = max(dist - 0.02, 0)`; mặt thoát của hộp chính entity bị back-face cull nên chỉ entity khác chắn tia.
+  - `rtShadow = số tia không bị chặn / N` → bóng có penumbra mềm; vật liệu sprite/sàn trộn giữa vùng sáng và ambient theo `rtShadow`.
+- **`--rt-samples 1` giữ đúng baseline 1 tia/pixel**: chỉ 1 tia tới tâm đèn (không jitter), cùng `tMax`, cùng cờ ray flag → dùng để A/B với Step 10. Đo được **858.6 FPS** no-vsync, render pass **0.689 ms**.
+- Chi phí tăng gần tuyến tính theo N: render pass 0.689 ms (N=1) → 1.435 ms (N=2) → 2.775 ms (N=4) → 5.212 ms (N=8) ở 1280×720, 4096 entity trang trí.
+
+### 2. Hình học hộp RT + phản chiếu sàn (`--reflections`)
+
+- **Hộp RT có chiều cao tỉ lệ với sprite** (`write_tlas_instances.comp`): mỗi entity vẫn là hộp đơn vị 12 tam giác nhưng trục Z không còn cố định `[-0.06, +0.60]`:
+  - `zBottom = -0.5 * kRtBoxThickness = -0.06` (`kRtBoxThickness = 0.12`) → `z = 0` luôn nằm trong hộp, tia bóng trong mặt phẳng sàn không đổi hành vi.
+  - `zTop = max(e.scale * kRtBoxReflectionScale, 0.06)` với `kRtBoxReflectionScale = 1.0` → phần nhô lên trên sàn cao bằng `scale` của sprite (sprite nhỏ phản chiếu ngắn, sprite lớn dài hơn).
+  - Row 2 ma trận instance: `(0, 0, zExtent, zCenter)` với `zCenter = 0.5 * (zTop + zBottom)`. Hằng số `kRtBoxThickness` / `kRtBoxReflectionScale` phải khớp giữa `src/main.cpp`, `write_tlas_instances.comp` và `background.frag`.
+- **Trong `background.frag`** khi `rtParams.y > 0.5`:
+  - `viewDir = normalize(fragViewDir)` (do `background.vert` xuất ra), `mirrorDir = reflect(viewDir, +Z)`; tia bắt đầu tại `(fragWorldPos, 0)` và đi lên, chạm thành hộp hoặc mặt trên của hộp phía trên sàn.
+  - Từ hit: `instanceCustomIndex` + `primitiveIndex` + barycentric → dựng lại vị trí local trong hộp đơn vị → UV theo mặt:
+    - Mặt trên/dưới (`|z| ≈ 0.5`): UV billboard `(x + 0.5, 0.5 - y)`.
+    - Thành bên: `u` theo phương tangent của thành, `v = 1 - worldZ / wallTop` (đọc `zScale`, `zOffset` từ object-to-world để biết chiều cao thật của từng entity), nên thành hộp mang ảnh billboard lật dọc.
+  - Texture lấy qua bindless: instance `< 6` → `textureIndex` từ gameplay SSBO (binding 7); instance `>= 6` → `textureIndex` + `flags` từ entity SSBO (binding 4); entity có cờ tint → nhân màu HSV giống `entity.mesh` (`hash11` + `hsv2rgb`, 85% greyscale + `*1.35`). `coverage = smoothstep(0.02, 0.60, texel.a)` để texel trong suốt không bị vẽ thành ô đục.
+  - Tia trượt / texel trong suốt → màu nền tối `reflectionBackground(hitT) = (0.012, 0.018, 0.040) / (1 + 0.15 * hitT)` (tối dần theo khoảng cách).
+  - `spriteShade = 0.45 + 0.65 * clamp(pool * intensity, 0, 1)` (gần vùng sáng của đèn thì phản chiếu rõ hơn); `gloss = 0.34 + 0.35 * (1 - clamp(-viewDir.z, 0, 1))` (góc nhìn càng xiên càng bóng); `rgb = mix(floorRgb, reflColor, gloss)`.
+  - **Ngân sách tia phản chiếu**: luôn có 1 tia gương; khi `--rt-samples` nhỏ thì thêm tia blur để tổng số tia sàn không quá cao: N=1 → **3 tia** (1 + 2 blur), N=2 → **2 tia** (1 + 1 blur), N=4/8 → **1 tia**. Tia blur lệch trong nón bán kính `kBlurRoughness = 0.055` quanh tia gương, xoay golden-angle + `pixelHash` (blur cố định, không noise thời gian); log `[RT] reflections: ... ray(s)/floor pixel`.
+- Ảnh hưởng: thêm **~0.5–0.7 ms** render pass ở 1280×720 (N=4: 2.775 → 3.454 ms; N=1 + reflections: 0.689 → ~2.86 ms vì có 3 tia sàn).
+- Ghi chú: đây là xấp xỉ có chủ đích — sprite gốc là billboard phẳng nằm trên `z = 0` nên không thể tự phản chiếu chính nó; hộp được kéo cao theo `scale` để tia phản chiếu có bề mặt thật để bắt và sample texture, cho cảm giác sàn bóng phản chiếu sprite (không phải mirror vật lý của mặt phẳng 2D).
+
+### 3. Scale flag runtime (`--entity-count K`, `--particle-count P`)
+
+- `--entity-count K` (bội số 64, `64..262144`, mặc định **4096**; đã test **16384**, **65536**):
+  - Entity SSBO `K × EntityGPU`, visible list `K × uint32`, gameplay SSBO vẫn 6 entity.
+  - `entity_update.comp`: dispatch `ceil(K / 64)` workgroup (local 64).
+  - `entity_cull.comp`: 1 workgroup × 256 quét hết `K` entity, ghi visible list + args `{ceil(visible / 64), 1, 1}`; indirect draw tự suy ra số task/mesh workgroup từ args.
+  - `write_tlas_instances.comp`: dispatch `ceil((6 + K) / 64)` workgroup; TLAS có **6 + K** instance (4102 / 16390 / 65542 với K = 4096 / 16384 / 65536).
+- `--particle-count P` (bội số 64, `64..1048576`, mặc định **16384**; đã test **65536**):
+  - Particle SSBO `P × 32` byte (`P = 65536` → 2 MiB).
+  - `particle.comp`: dispatch `ceil(P / 256)` workgroup.
+  - `particle.task`: push constant `{particleCount, workgroupCount = ceil(P / 64)}`, payload = `P`, phát `EmitMeshTasksEXT(ceil(P / 64), 1, 1)`.
+  - `particle.mesh`: xử lý workgroup cuối không đủ 64 particle (`valid = min(64, P - base)` → `SetMeshOutputsEXT(valid * 4, valid * 2)`), không đọc quá SSBO.
+  - Legacy `particle.vert` (`--legacy-particles`): `vkCmdDraw(4, P, 0, 0)`.
+- Log khởi động in đúng số workgroup/byte theo runtime (không còn hard-code 4096/16384); `[Step 9]` in `visible=.../K`, `TLAS=6+K instances`.
+
+### 4. Điều kiện TLAS BUILD / UPDATE
+
+- Mỗi slot frame-in-flight có 1 TLAS; `forceBuild = firstSlotUse || tlasRebuild_ || instanceCountChanged`:
+  - `firstSlotUse = !tlasSlot.built` → BUILD lần đầu cho slot 0 và slot 1 (log `TLAS mode: BUILD (slot 0 first use)`, `BUILD (slot 1 first use)`).
+  - `tlasRebuild_` (`--tlas-rebuild`) → BUILD mọi frame (log `(forced by --tlas-rebuild)` một lần).
+  - `instanceCountChanged = lastTlasInstanceCount_ != 0 && lastTlasInstanceCount_ != totalTlasInstanceCount_` → frame đổi số instance tự chuyển sang BUILD, frame sau trở lại UPDATE (log `BUILD (instance count cũ -> mới)`).
+- Các frame còn lại dùng `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` in-place (`srcAccelerationStructure = dstAccelerationStructure`, `PREFER_FAST_BUILD`); đã bỏ điều kiện "dính BUILD" của bản trước.
+- Kết quả RX 7600 (4096 entity): UPDATE **~0.001–0.008 ms**/frame; `--tlas-rebuild` BUILD avg **0.470 ms**/frame.
+
+### 5. Timeline semaphore signal-only + thứ tự fence/acquire
+
+- `vkQueueSubmit` signal **2 semaphore**: `renderFinishedSemaphores_[imageIndex]` (binary, per swapchain image) và `timelineSemaphore_` với value `framesSubmitted_` (1, 2, 3, ...) qua `VkTimelineSemaphoreSubmitInfo`.
+- **Timeline semaphore chỉ được signal, không bao giờ được wait** (không nằm trong wait list của submit/present, không `vkWaitSemaphores`/`vkWaitForFences` trên timeline) → chỉ theo dõi tiến độ GPU; pacing frame vẫn do fence per-slot (`inFlightFences_`) đảm bảo.
+- `vkQueuePresentKHR` chỉ chờ `renderFinishedSemaphores_[imageIndex]` (`waitSemaphoreCount = 1`, `pWaitSemaphores = signalSemaphores` trỏ vào phần tử đầu).
+- `vkWaitForFences(slot)` được dời lên **trước** `vkAcquireNextImageKHR` → semaphore `imageAvailableSemaphores_[slot]` chắc chắn đã hoàn tất wait của frame trước khi acquire lại (tránh validation warning "semaphore has pending operations"), đồng thời UBO/gameplay/timestamp của slot an toàn để ghi đè.
+- Cleanup: `vkDestroySemaphore(timelineSemaphore_)` cùng các semaphore/fence khác.
+
+### 6. Profiling GPU từng stage + CPU từng phase
+
+- **GPU timestamps** (`VK_QUERY_TYPE_TIMESTAMP`, query pool 30 query = 2 slot × 7 stage × 2 + 2 MLP): `particle_compute`, `entity_update`, `entity_cull`, `write_tlas_instances`, `tlas_build`, `fragment_rt`, `mesh_rt`.
+  - `fragment_rt` và `mesh_rt` cùng bọc render pass (2 worker secondary ghi timestamp ở 2 stage khác nhau), có giá trị bằng nhau; **GPU total chỉ cộng `max(fragment_rt, mesh_rt)` một lần** để không đếm đúp render pass.
+  - Mỗi 60 frame in `[Step 9] frame N: ... | GPU total=... ms | visible=.../K, TLAS=... instances, rt=... shadow ray(s)/pixel (+ floor reflections), FPS=...` (FPS ở đây là wall FPS trung bình từ đầu tới frame đó).
+- **CPU phases** đo bằng `steady_clock` mỗi frame: `setup` (poll MLP + updateGame + submit MLP + collect timestamp slot + camera UBO + upload 6 gameplay entity), `fence_wait`, `acquire`, `record` (primary + chờ 2 worker; log thêm workers avg), `submit`, `present` (gồm cả resize recreate), `frame` (toàn bộ vòng lặp).
+  - Mỗi 60 frame in `[Step 11 CPU] frame N: CPU frame=... ms (setup=..., fence_wait=..., acquire=..., record=... [workers avg=...], submit=..., present=...), window ... FPS (wall)`.
+  - Khi thoát in `Step 11 CPU profile summary`:
+    - `CPU frame avg = setup + fence_wait + acquire + record + submit + present`, `CPU non-present = frame - present`, `wall FPS`.
+    - `GPU total avg = compute stages + render pass (max(fragment_rt, mesh_rt))`.
+    - Kết luận bottleneck: **vsync-paced** nếu không có `--no-vsync`; có `--no-vsync` thì **GPU-bound** khi `GPU total > 1.15 × CPU non-present`, **CPU-bound** khi ngược lại và **balanced** nếu trong ±15%. Khi GPU-bound, `present` phình ra là **back-pressure** của swapchain chờ GPU; khi CPU-bound, headroom bị giới hạn bởi đường record/submit/acquire + present. Verdict được in kèm giải thích trong log.
+
+### 7. Kết quả đo (RX 7600, 1280×720, `--no-vsync`, 180 frame mỗi run)
+
+| Cờ thêm (`--frames 180 --no-vsync`) | Wall FPS | GPU tổng (ms) | CPU frame (ms) | CPU non-present (ms) | present (ms) | Bottleneck |
+|---|---:|---:|---:|---:|---:|---|
+| (mặc định: `--rt-samples 4`) | 293.8 | 2.792 | 3.380 | 0.866 | 2.515 | GPU-bound |
+| `--rt-samples 1` | 858.6 | 0.707 | 1.158 | 0.701 | 0.457 | balanced |
+| `--rt-samples 2` | 512.2 | 1.451 | 1.939 | 0.834 | 1.106 | GPU-bound |
+| `--rt-samples 8` | 166.7 | 5.230 | 5.971 | 0.956 | 5.016 | GPU-bound |
+| `--reflections` | 244.0 | 3.472 | 4.072 | 0.843 | 3.229 | GPU-bound |
+| `--reflections --rt-samples 1` | 285.6 | 2.880 | 3.479 | 0.900 | 2.579 | GPU-bound |
+| `--reflections --rt-samples 8` | 155.6 | 5.673 | 6.387 | 0.989 | 5.398 | GPU-bound |
+| `--entity-count 16384` | 118.1 | 7.675 | 8.416 | 1.065 | 7.351 | GPU-bound |
+| `--entity-count 65536` | 35.3 | 27.037 | 28.080 | 2.124 | 25.955 | GPU-bound |
+| `--particle-count 65536` | 289.8 | 2.850 | 3.429 | 0.827 | 2.601 | GPU-bound |
+| `--entity-count 65536 --particle-count 65536` | 46.4 | 20.634 | 21.544 | 1.486 | 20.059 | GPU-bound |
+| `--reflections --entity-count 65536 --particle-count 65536` | 55.2 | 17.252 | 17.887 | 1.543 | 16.344 | GPU-bound |
+| `--rt-samples 8 --reflections --entity-count 65536 --particle-count 65536` | 38.4 | 24.666 | 25.991 | 2.501 | 23.491 | GPU-bound |
+| `--rt-samples 1 --reflections --entity-count 65536 --particle-count 65536` | 83.5 | 11.066 | 11.923 | 1.325 | 10.599 | GPU-bound |
+
+Thành phần GPU/CPU tiêu biểu (4096 entity, 16384 particle):
+
+- Mặc định N=4: `particle_compute 0.002`, `entity_update 0.001`, `entity_cull 0.005`, `write_tlas_instances 0.001`, `tlas_build 0.007` (gồm BUILD lần đầu của 2 slot), compute stages **0.017 ms** + render pass **2.775 ms** = GPU **2.792 ms**. CPU: `setup 0.083 + fence_wait 0.120 + acquire 0.097 + record 0.433 (workers 0.284) + submit 0.109 + present 2.515 = 3.380 ms`.
+- `--reflections` N=4: render pass 2.775 → **3.454 ms** (+0.68 ms, phản chiếu 1 tia/sàn pixel).
+- N=1 + `--reflections`: render pass **2.862 ms** (1 tia bóng + 3 tia phản chiếu blur/sàn pixel).
+- `--entity-count 16384`: render pass **7.642 ms**; `65536`: **26.939 ms** (compute stages 0.10 ms). Entity vẫn là chi phí fragment/mesh chính (mỗi entity phủ texture alpha + ray query bóng/reflection).
+- `--particle-count 65536`: compute dispatch 0.002 → **0.007 ms**, GPU tổng 2.850 ms (gần như không đổi so với 2.792 ms — particle rất rẻ).
+- `--tlas-rebuild` (120 frame FIFO): compute stages 0.484 ms (chủ yếu `tlas_build` avg 0.470 ms) so với UPDATE ~0.007 ms.
+- Ghi chú: các run 65536 entity dao động mạnh giữa các lần chạy do clock/power GPU (ví dụ run `--entity-count 65536` avg 27.0 ms trong khi run `--entity-count 65536 --particle-count 65536` avg 20.6 ms dù cùng 65536 entity; `fragment_rt` min/max 1.3–94 ms/frame) — bảng trên là số trung bình của từng run 180 frame, không phải so sánh tuyệt đối giữa các run stress.
+
+**Giải thích headroom `--no-vsync`**: baseline Step 10 (1 tia/pixel) đạt ~1106–1219 FPS và bị giới hạn bởi đường CPU present (0.55–0.70 ms) trong khi GPU chỉ ~0.42 ms. Sau Step 11, ở mặc định 4 tia bóng + 4096 entity, GPU render pass 2.775 ms > CPU non-present 0.866 ms → **GPU-bound**; `vkQueuePresentKHR` 2.515 ms chủ yếu là chờ swapchain/GPU chứ không phải CPU chậm. Chỉ khi hạ `--rt-samples 1` (GPU 0.707 ms) thì GPU và CPU non-present (0.701 ms) cân bằng (~859 FPS) — lúc này giới hạn là tổng hợp của render pass 0.689 ms và đường record/submit/acquire (~0.70 ms). Muốn tăng FPS hơn nữa phải giảm chi phí fragment RT (số tia, độ phủ entity, resolution) hoặc giảm chi phí record/CPU; tăng tốc riêng `present` không giải quyết được vì present đang chờ GPU.
+
+**So sánh vsync (FIFO, `--frames 120`, mặc định)**: 119.9 FPS (khóa vsync ~120 Hz), GPU tổng 5.069 ms, CPU frame 8.284 ms = non-present 7.028 ms (acquire 5.990 ms chờ vsync) + present 1.256 ms → **vsync-paced**; `--reflections`: 118.8 FPS, GPU 4.921 ms.
+
+### 8. Kiểm chứng
+
+| Test | Kết quả |
+|---|---|
+| `build.bat` | 0 warning, 0 error |
+| `run.bat --frames 120` | exit 0, 0 validation, **119.9 FPS** (FIFO), TLAS log `BUILD (slot 0 first use)` → `BUILD (slot 1 first use)` → `UPDATE`, GPU 5.07 ms, vsync-paced |
+| `run.bat --frames 120 --reflections` | exit 0, 0 validation, **118.8 FPS**, GPU 4.92 ms |
+| `run.bat --frames 120 --fsm` | exit 0, 0 validation, **119.0 FPS**, MLP disabled |
+| `run.bat --frames 120 --legacy-particles` | exit 0, 0 validation, **118.9 FPS**, legacy `particle.vert` |
+| `run.bat --frames 120 --tlas-rebuild` | exit 0, 0 validation, **118.7 FPS**; BUILD cả 120 frame (log `BUILD (slot 0 first use) (forced by --tlas-rebuild)`, `BUILD (slot 1 first use)`, 0 dòng UPDATE); `tlas_build` avg 0.470 ms, compute stages 0.484 ms |
+| `run.bat --frames 120 --no-vsync --rt-samples 8 --reflections --entity-count 16384 --particle-count 65536` | exit 0, 0 validation, **60.1–74.6 FPS**, GPU **15.51–12.16 ms** (dao động clock GPU giữa 2 lần chạy), GPU-bound |
+| 14 tổ hợp `--no-vsync` ở bảng mục 7 | tất cả exit 0, **0 VUID / Validation Warning / Validation Error** |
+| Resize trực tiếp `--frames 400 --no-vsync --reflections --rt-samples 8 --entity-count 16384 --particle-count 65536` | 1280×720 → 984×601 → 1384×821: `Swapchain recreated` nhiều lần, render tiếp tục đúng (có ảnh chụp), 0 validation, GPU 15.97 ms, 57.2 FPS |
+| Ảnh chụp so sánh | `--reflections` N=4 vs không reflection vs `--reflections --rt-samples 1`: thấy rõ hộp phản chiếu + texture/tint, N=1 cho ảnh blur 3 tia; bóng mềm N=4/8 mượt hơn N=1 |
+| `run.bat --help` | liệt kê đủ `--rt-samples`, `--reflections`, `--entity-count`, `--particle-count` cùng các cờ cũ |
+
+### Pipeline / Resource mới hoặc thay đổi (Step 11)
+
+- **`CameraUBO` 96 byte** (thêm `vec4 rtParams` ở offset 80) — cập nhật ở cả 8 shader.
+- **Query pool 30 query**: thêm 2 stage `fragment_rt` / `mesh_rt` (mỗi slot) và 2 query MLP như cũ.
+- **Hộp RT**: `kRtBoxThickness = 0.12`, `kRtBoxReflectionScale = 1.0`; `zTop = max(scale * 1.0, 0.06)` (khớp giữa `main.cpp`, `write_tlas_instances.comp`, `background.frag`); `kBoxVerts[24]` / `kBoxIndices[36]` trong `background.frag` khớp `kRtBoxVertices` / `kRtBoxIndices` trong `main.cpp`.
+- **Cờ mới**: `--rt-samples N`, `--reflections`, `--entity-count K`, `--particle-count P`.
+- **Buffers runtime**: entity SSBO `K × EntityGPU`, visible list `K × uint32`, particle SSBO `P × 32` byte, TLAS instance buffer `(6 + K) × 64` byte mỗi slot.
+- **Đồng bộ**: timeline semaphore signal-only (value = `framesSubmitted_`); `renderFinishedSemaphores_` theo từng swapchain image được present chờ; fence-wait trước acquire.
+- **Profiling**: `stageStats_` 7 stage, accumulator CPU 7 phase (cửa sổ 60 frame + toàn run), `Step 11 CPU profile summary` + verdict bottleneck.
+- File sửa: `src/main.cpp`, `shaders/background.frag`, `background.vert`, `sprite.frag`, `sprite.vert`, `entity.frag`, `entity.mesh`, `entity.task`, `entity_update.comp`, `entity_cull.comp`, `particle.mesh`, `particle.vert`, `write_tlas_instances.comp`, `README.md`.
 
 ---
 

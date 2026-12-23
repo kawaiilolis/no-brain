@@ -1,6 +1,6 @@
 #version 450
 
-// Step 9 (GPU-driven entities): task shader for the 4096 decorative entities.
+// Step 9 (GPU-driven entities): task shader for the GPU-driven decorative entities.
 // vkCmdDrawMeshTasksIndirectEXT launches ceil(visibleCount / 64) task
 // workgroups (args written by entity_cull.comp); gl_WorkGroupID.x is the batch
 // index and one batch covers 64 consecutive entries of the visible list.

@@ -13,6 +13,7 @@ layout(location = 3) out vec2 fragWorldPos;  // world position on z = 0 (ray que
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;  // offset 0
     vec4 light;     // offset 64: xy = light position, z = intensity, w = time
+    vec4 rtParams;  // offset 80: x = rt samples, y = reflections, z = disk radius, w = time
 } camera;
 
 // Per-sprite push constants (96 bytes): model matrix + state tint colour +

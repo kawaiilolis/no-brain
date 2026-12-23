@@ -19,7 +19,8 @@ layout(set = 0, binding = 1) uniform sampler2D textures[];
 // VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR) for inline ray queries.
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
-    vec4 light;
+    vec4 light;     // xy = orbiting light, z = intensity, w = time
+    vec4 rtParams;  // x = rt samples, y = reflections, z = light disk radius, w = time
 } camera;
 
 layout(set = 0, binding = 3) uniform accelerationStructureEXT tlas;
@@ -35,6 +36,47 @@ layout(push_constant) uniform PushConstants {
     int pad2;
 } pc;
 
+// Fixed per-pixel hash (no temporal noise): rotates the shadow sample set.
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+// Step 11 soft shadow: average visibility over `samples` shadow rays toward
+// points on the light disk. --rt-samples 1 keeps the exact center-sample ray
+// and tMax of the original 1-ray/pixel baseline.
+float shadowVisibility(vec2 originXY, vec2 lightCenter, float diskRadius,
+                       int samples, float pixelHash) {
+    const float kGoldenAngle = 2.399963229728653;
+    float visible = 0.0;
+    for (int i = 0; i < samples; ++i) {
+        vec2 samplePos = lightCenter;
+        if (samples > 1) {
+            const float fi = float(i);
+            const float radius = sqrt((fi + 0.5) / float(samples));
+            const float theta = fi * kGoldenAngle + pixelHash * 6.28318530718;
+            samplePos += vec2(cos(theta), sin(theta)) * (radius * diskRadius);
+        }
+        const vec2 toSample = samplePos - originXY;
+        const float sampleDist = length(toSample);
+        const vec3 dir = vec3(toSample / max(sampleDist, 1e-4), 0.0);
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, tlas,
+                              gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT |
+                                  gl_RayFlagsTerminateOnFirstHitEXT,
+                              0xFF, vec3(originXY, 0.0), 0.0, dir,
+                              max(sampleDist - 0.02, 0.0));
+        while (rayQueryProceedEXT(rq)) {
+        }
+        if (rayQueryGetIntersectionTypeEXT(rq, true) ==
+            gl_RayQueryCommittedIntersectionNoneEXT) {
+            visible += 1.0;
+        }
+    }
+    return visible / float(samples);
+}
+
 void main() {
     // The index comes from the per-draw push constant; nonuniformEXT marks it as
     // non-uniform so the shader uses shaderSampledImageArrayNonUniformIndexing.
@@ -49,28 +91,22 @@ void main() {
     bool tinted = min(pc.tint.r, min(pc.tint.g, pc.tint.b)) < 0.99;
     vec3 rgb = tinted ? stateColor : base;
 
-    // ---- Ray-traced 2D lighting: exactly ONE ray query per fragment ----------
-    // The TLAS holds one thin box per entity (same footprint/rotation/scale as
-    // the sprite quad, thickness 0.12 around z = 0). The ray starts at this
-    // fragment's world position - inside the entity's own box - and travels to
-    // the orbiting point light in the z = 0 plane. CullBackFace discards the exit
-    // face of the own box, so only OTHER entities between the fragment and the
-    // light block the ray (a ray-traced cast shadow).
+    // ---- Ray-traced 2D lighting: soft shadow rays over the light disk --------
+    // The TLAS holds one unit box per entity (sprite quad extruded from
+    // z = -0.06 to +scale; XY footprint/rotation/scale match the sprite quad).
+    // Each shadow ray starts at this fragment's world position - inside the
+    // entity's own box at z = 0 - and travels to a sample point on the light
+    // disk in the z = 0 plane. CullBackFace discards the exit face of the own
+    // box, so only OTHER entities between the fragment and that light sample
+    // block the ray. The result is averaged over `camera.rtParams.x` samples
+    // (1 = exact center ray baseline, 2/4/8 = soft over the light disk).
+    const int shadowSamples = clamp(int(camera.rtParams.x + 0.5), 1, 8);
+    const float rtShadow = shadowVisibility(
+        fragWorldPos, camera.light.xy, camera.rtParams.z, shadowSamples,
+        hash12(gl_FragCoord.xy));
     const vec2 toLight = camera.light.xy - fragWorldPos;
     const float lightDist = length(toLight);
     const vec3 lightDir = vec3(toLight / max(lightDist, 1e-4), 0.0);
-
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, tlas,
-                          gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT |
-                              gl_RayFlagsTerminateOnFirstHitEXT,
-                          0xFF, vec3(fragWorldPos, 0.0), 0.0, lightDir,
-                          max(lightDist - 0.02, 0.0));
-    while (rayQueryProceedEXT(rq)) {
-    }
-    const bool occluded = rayQueryGetIntersectionTypeEXT(rq, true) !=
-                          gl_RayQueryCommittedIntersectionNoneEXT;
-    const float rtShadow = occluded ? 0.0 : 1.0;
 
     // 2D direct lighting: treat the sprite as a shallow dome so the side facing
     // the light is brighter while the far side falls into shade. Blocked

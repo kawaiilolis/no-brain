@@ -26,15 +26,17 @@
 //                                       Idle/Patrol/Chase/Attack, tint via push constants
 //   * bindless textures              -> descriptor indexing (runtime sampler2D[] array,
 //                                       PARTIALLY_BOUND_BIT), textureIndex in push constants
-//   * compute particles              -> particle.comp writes a 16384-particle SSBO
-//                                       (binding 2); barrier COMPUTE->VERTEX; particle.vert
-//                                       reads it via gl_InstanceIndex (instanced quad draw),
-//                                       GPU timestamps measure the dispatch time per frame
-//   * ray tracing (ray query)        -> VK_KHR_ray_query: BLAS = unit thin box (sprite quad
-//                                       extruded), TLAS = 6 entity instances rebuilt every
-//                                       frame; binding 3 = TLAS; sprite.frag + background.frag
-//                                       cast 1 ray/pixel toward an orbiting point light for
-//                                       2D lighting + ray-traced shadows
+//   * compute particles              -> particle.comp writes a runtime-sized particle SSBO
+//                                       (--particle-count, default 16384; binding 2);
+//                                       barrier COMPUTE->VERTEX; particle.vert reads it
+//                                       via gl_InstanceIndex (instanced quad draw), GPU
+//                                       timestamps measure the dispatch time per frame
+//   * ray tracing (ray query)        -> VK_KHR_ray_query: inline ray query in fragment shaders;
+//                                       BLAS = unit box (sprite quad extruded above/below the
+//                                       floor), TLAS = 6 + K instances in 2 slots written on
+//                                       the GPU; binding 3 = TLAS; shadows (N jittered rays
+//                                       over the light disk) + --reflections (planar floor
+//                                       reflection rays shaded through the bindless textures)
 //   * enemy MLP (compute shader)     -> mlp.comp: 8 -> 24 -> 16 -> 4 MLP (ReLU + softmax) in
 //                                       a Vulkan compute shader, one invocation per enemy;
 //                                       weights fixed in C++ -> SSBO; launched ~10 Hz, async
@@ -53,15 +55,18 @@
 //                                       worker 1) while main records compute + TLAS in the
 //                                       primary buffer; primary executes both secondaries in
 //                                       the render pass, one submit on the graphics queue
-//   * GPU-driven entities (4096)     -> compute entity_update (SSBO simulation + bounce) ->
-//                                       entity_cull (screen bounds, atomic visible list +
-//                                       indirect args) -> task/mesh shader indirect draw
-//                                       (64 entities/workgroup, bindless texture + hue tint)
-//   * GPU-written TLAS instances     -> write_tlas_instances.comp writes all 4102
-//                                       VkAccelerationStructureInstanceKHR (6 CPU gameplay +
-//                                       4096 decorative) into a device-local SSBO that is also
-//                                       a TLAS build input; TLAS rebuilt every frame, ray
-//                                       queries traverse all 4102 instances
+//   * GPU-driven entities            -> runtime K decorative entities (--entity-count,
+//                                       default 4096): compute entity_update (SSBO
+//                                       simulation + bounce) -> entity_cull (screen bounds,
+//                                       atomic visible list + indirect args) -> task/mesh
+//                                       shader indirect draw (64 entities/workgroup,
+//                                       bindless texture + hue tint)
+//   * GPU-written TLAS instances     -> write_tlas_instances.comp writes all 6 + K
+//                                       VkAccelerationStructureInstanceKHR (6 CPU
+//                                       gameplay + K decorative) into a device-local SSBO
+//                                       that is also a TLAS build input (BUILD on first
+//                                       slot use / forced rebuild / instance count change,
+//                                       UPDATE otherwise); ray queries traverse all 6 + K
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -71,6 +76,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -141,22 +147,18 @@ constexpr const char* kTextureFiles[kTextureCount] = {
 };
 
 // Compute particles (step 5): one SSBO shared by particle.comp (write) and
-// particle.vert (read). 16384 particles x 32 bytes = 512 KiB.
-constexpr uint32_t kParticleCount = 16384;
+// particle.vert / particle.mesh (read). Runtime count (--particle-count, default
+// 16384; 32 bytes each = 512 KiB at the default).
+constexpr uint32_t kDefaultParticleCount = 16384;
+constexpr uint32_t kMaxSupportedParticleCount = 1048576;
 constexpr uint32_t kParticleWorkgroupSize = 256;
-constexpr uint32_t kParticleWorkgroups =
-    (kParticleCount + kParticleWorkgroupSize - 1) / kParticleWorkgroupSize;
 
 // Step 8 (VK_EXT_mesh_shader): mesh shader particle budget. One invocation emits
 // one particle quad (4 vertices, 2 triangles); 64 invocations -> 256 vertices and
 // 128 triangles per workgroup (RX 7600 limits: 256 mesh output vertices and 256
-// mesh output primitives). The task shader launches kParticleMeshWorkgroups mesh
+// mesh output primitives). The task shader launches ceil(particleCount / 64) mesh
 // workgroups from a single task workgroup.
 constexpr uint32_t kParticleMeshInvocations = 64;
-constexpr uint32_t kParticleMeshWorkgroups =
-    (kParticleCount + kParticleMeshInvocations - 1) / kParticleMeshInvocations;
-static_assert(kParticleCount % kParticleMeshInvocations == 0,
-              "particle count must be a multiple of the mesh shader workgroup size");
 static_assert(kParticleMeshInvocations * 4 <= 256 &&
                   kParticleMeshInvocations * 2 <= 256,
               "64 particles/workgroup must fit 256 mesh output vertices and 256 primitives");
@@ -169,32 +171,46 @@ static_assert(kRecordingWorkerCount == 2, "entity split assumes exactly two work
 static_assert(kRecordingEntitySplit * 2 == 6, "expected 6 entities (1 player + 4 enemies + 1 object)");
 constexpr uint32_t kMaxAttackSources = 4;  // the 4 FSM enemies (entities_[1..4])
 
-// Step 9 (Hướng B - GPU-driven entities): 4096 decorative sprites simulated,
-// culled and drawn entirely on the GPU. One batch = 64 entities = 1 task
-// workgroup -> 1 mesh workgroup of 64 invocations (4 vertices + 2 triangles each).
-constexpr uint32_t kDecorativeEntityCount = 4096;
+// Step 9 (Hướng B - GPU-driven entities): decorative sprites simulated, culled
+// and drawn entirely on the GPU. Runtime count (--entity-count, default 4096;
+// 16384 and 65536 supported). One batch = 64 entities = 1 task workgroup -> 1
+// mesh workgroup of 64 invocations (4 vertices + 2 triangles each).
+constexpr uint32_t kDefaultEntityCount = 4096;
+constexpr uint32_t kMaxSupportedEntityCount = 262144;
 constexpr uint32_t kDecorativeBatchSize = 64;
-constexpr uint32_t kDecorativeBatchCount =
-    (kDecorativeEntityCount + kDecorativeBatchSize - 1) / kDecorativeBatchSize;
-static_assert(kDecorativeEntityCount % kDecorativeBatchSize == 0,
-              "decorative entity count should be a multiple of the batch size (64)");
 constexpr uint32_t kEntityUpdateWorkgroupSize = 64;
-constexpr uint32_t kEntityUpdateWorkgroups =
-    (kDecorativeEntityCount + kEntityUpdateWorkgroupSize - 1) / kEntityUpdateWorkgroupSize;
 constexpr uint32_t kEntityCullWorkgroupSize = 256;  // 1 workgroup loops over all entities
 constexpr uint32_t kTlasWriteWorkgroupSize = 64;
 constexpr uint32_t kEntityFlagTinted = 1u << 0;     // random hue tint in entity.mesh
 constexpr VkDeviceSize kEntityIndirectArgsOffset = 0;  // VkDrawMeshTasksIndirectCommandEXT at args[0..11]
 
-// Step 9 (per-stage GPU timestamps): one start/end pair per stage per frame slot.
+// Step 11: RT sampling defaults / flags.
+constexpr uint32_t kDefaultRtSamples = 4;  // 1 (A/B baseline), 2, 4, 8
+constexpr float kLightDiskRadius = 0.16f;  // world-space radius of the light disk for soft shadows
+constexpr uint32_t kMaxReflectionBlurRays = 2;  // extra rays when --rt-samples is small
+
+// Step 9 (per-stage GPU timestamps) + Step 11 (fragment/mesh / RT pass): one
+// start/end pair per stage per frame slot.
 constexpr uint32_t kStageParticleCompute = 0;
 constexpr uint32_t kStageEntityUpdate = 1;
 constexpr uint32_t kStageEntityCull = 2;
 constexpr uint32_t kStageWriteTlas = 3;
 constexpr uint32_t kStageTlasBuild = 4;
-constexpr uint32_t kStageCount = 5;
+constexpr uint32_t kStageFragment = 5;
+constexpr uint32_t kStageMesh = 6;
+constexpr uint32_t kStageCount = 7;
 constexpr uint32_t kStageQueriesPerSlot = kStageCount * 2;
-constexpr uint32_t kStageLogInterval = 30;  // log per-stage ms every N frames
+constexpr uint32_t kStageLogInterval = 60;  // log per-stage GPU + CPU profile every N frames
+
+// Step 11 (CPU frame profiling): per-phase wall times averaged over a 60-frame window.
+constexpr uint32_t kCpuPhaseSetup = 0;      // game/MLP + slot prep (timestamps, UBO, gameplay upload)
+constexpr uint32_t kCpuPhaseFenceWait = 1;  // vkWaitForFences(slot)
+constexpr uint32_t kCpuPhaseAcquire = 2;    // vkAcquireNextImageKHR
+constexpr uint32_t kCpuPhaseRecord = 3;     // primary recording + waiting for the 2 workers
+constexpr uint32_t kCpuPhaseSubmit = 4;     // vkQueueSubmit
+constexpr uint32_t kCpuPhasePresent = 5;    // vkQueuePresentKHR (+ resize recreate)
+constexpr uint32_t kCpuPhaseFrame = 6;      // whole loop iteration wall time
+constexpr uint32_t kCpuPhaseCount = 7;
 
 // Step 10: TLAS update mode (BUILD vs UPDATE)
 enum class TlasUpdateMode {
@@ -208,11 +224,15 @@ constexpr VkBuildAccelerationStructureFlagBitsKHR kTlasBuildFlags =
 constexpr VkBuildAccelerationStructureFlagBitsKHR kTlasUpdateFlags =
     VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
 
-// Ray tracing (step 6): VK_KHR_ray_query, exactly one ray per fragment, inline
-// in the fragment shaders (no ray tracing pipeline). Each entity is a thin box
-// (the sprite quad extruded along Z) in the TLAS; rays travel in the z = 0 plane
-// toward an orbiting point light stored in CameraUBO::light.
-constexpr float kRtBoxThickness = 0.12f;     // world-space box thickness around z = 0
+// Ray tracing (step 6 + 9 + 11): VK_KHR_ray_query, inline in the fragment shaders
+// (no ray tracing pipeline). Each entity is a unit box (the sprite quad footprint
+// extruded from z = -kRtBoxThickness/2 below the floor to z = +scale *
+// kRtBoxReflectionScale above it) in the TLAS. Shadow rays travel in the z = 0
+// plane (inside every box) toward the orbiting point light stored in
+// CameraUBO::light; floor reflection rays (--reflections) leave z = 0 upward and
+// hit the extruded side walls / top faces of the same boxes.
+constexpr float kRtBoxThickness = 0.12f;         // slab bottom (z = -0.06 keeps z = 0 inside)
+constexpr float kRtBoxReflectionScale = 1.0f;    // wall height above floor = scale * this
 constexpr float kLightOrbitSpeed = 0.55f;    // radians / second
 constexpr float kLightOrbitRadiusX = 1.38f;
 constexpr float kLightOrbitRadiusY = 0.66f;
@@ -526,9 +546,11 @@ struct Vertex {
 struct alignas(16) CameraUBO {
     Mat4 viewProj;  // offset 0,  64 bytes
     Vec4 light;     // offset 64, 16 bytes: xy = light position, z = intensity, w = time
+    Vec4 rtParams;  // offset 80, 16 bytes: x = rt samples, y = reflections, z = light disk radius, w = time
 };
-static_assert(sizeof(CameraUBO) == 80, "CameraUBO must be 80 bytes (mat4 viewProj + vec4 light)");
+static_assert(sizeof(CameraUBO) == 96, "CameraUBO must be 96 bytes (mat4 + vec4 light + vec4 rtParams)");
 static_assert(offsetof(CameraUBO, light) == 64, "CameraUBO::light must be at offset 64");
+static_assert(offsetof(CameraUBO, rtParams) == 80, "CameraUBO::rtParams must be at offset 80");
 
 // Per-sprite push constants: model matrix = T * Rz * S (vertex stage), state tint
 // colour and bindless texture index (fragment stage). 64 + 16 + 4 bytes padded to
@@ -623,7 +645,7 @@ struct TlasWritePushConstants {
     uint32_t blasAddressLo;  // BLAS device address, low 32 bits
     uint32_t blasAddressHi;  // BLAS device address, high 32 bits
     uint32_t gameplayCount;  // 6 CPU-uploaded gameplay entities
-    uint32_t totalCount;     // 4102 = 6 gameplay + 4096 decorative
+    uint32_t totalCount;     // 6 + entityCount (runtime, --entity-count)
 };
 static_assert(sizeof(TlasWritePushConstants) == 16, "TlasWritePushConstants must be 16 bytes");
 static_assert(offsetof(TlasWritePushConstants, gameplayCount) == 8,
@@ -850,12 +872,11 @@ constexpr std::array<uint32_t, 36> kRtBoxIndices = {
 };
 constexpr uint32_t kRtBoxPrimitiveCount = 12;
 constexpr uint32_t kRtEntityInstanceCount = 6;  // entities_ (1 player + 4 enemies + 1 object)
-// Step 9: the TLAS holds the 6 gameplay entities + 4096 GPU-driven decorative
-// entities = 4102 instances, written each frame by write_tlas_instances.comp.
-constexpr uint32_t kTotalTlasInstanceCount = kRtEntityInstanceCount + kDecorativeEntityCount;
-static_assert(kTotalTlasInstanceCount == 4102, "TLAS must hold 6 gameplay + 4096 decorative instances");
-constexpr uint32_t kTlasWriteWorkgroups =
-    (kTotalTlasInstanceCount + kTlasWriteWorkgroupSize - 1) / kTlasWriteWorkgroupSize;
+// Step 9/11: the TLAS holds the 6 gameplay entities + runtime entityCount_
+// decorative entities (default 4096 -> 4102 instances), written each frame by
+// write_tlas_instances.comp. The total count is computed at runtime from
+// --entity-count; when it changes the TLAS build mode switches to BUILD and then
+// returns to UPDATE on the following frame.
 // The GLSL shader writes VkAccelerationStructureInstanceKHR as 3 vec4 rows +
 // 2 packed uint32 words + the 64-bit BLAS reference (lo, hi): verify the layout
 // used by write_tlas_instances.comp matches the Vulkan struct on this ABI.
@@ -978,8 +999,22 @@ struct SwapchainSupportDetails {
 class VulkanApp {
 public:
     explicit VulkanApp(int maxFrames, bool mlpEnabled, bool forceLegacyParticles,
-                   bool noVsync, bool tlasRebuild)
-        : maxFrames_(maxFrames),
+                       bool noVsync, bool tlasRebuild, uint32_t rtSamples,
+                       bool reflections, uint32_t entityCount, uint32_t particleCount)
+        : rtSamples_(rtSamples),
+          reflections_(reflections),
+          entityCount_(entityCount),
+          particleCount_(particleCount),
+          particleWorkgroups_((particleCount + kParticleWorkgroupSize - 1) /
+                              kParticleWorkgroupSize),
+          particleMeshWorkgroups_((particleCount + kParticleMeshInvocations - 1) /
+                                  kParticleMeshInvocations),
+          entityUpdateWorkgroups_((entityCount + kEntityUpdateWorkgroupSize - 1) /
+                                  kEntityUpdateWorkgroupSize),
+          totalTlasInstanceCount_(kRtEntityInstanceCount + entityCount),
+          tlasWriteWorkgroups_((totalTlasInstanceCount_ + kTlasWriteWorkgroupSize - 1) /
+                               kTlasWriteWorkgroupSize),
+          maxFrames_(maxFrames),
           mlpEnabled_(mlpEnabled),
           forceLegacyParticles_(forceLegacyParticles),
           noVsync_(noVsync),
@@ -1036,10 +1071,11 @@ private:
         createImageViews();
         createRenderPass();
         createDescriptorSetLayout();
+        createPipelineCache();      // Step 10: load cache BEFORE creating any pipeline so it seeds them
         createGraphicsPipeline();
         createBackgroundPipeline();  // ray-traced floor, depends on renderPass_ + layout
         createParticlePipeline();    // depends on renderPass_ + descriptorSetLayout_
-        createEntityPipeline();      // Step 9: task+mesh+frag for 4096 GPU-driven entities
+        createEntityPipeline();      // Step 9: task+mesh+frag for GPU-driven entities
         createComputePipeline();     // depends on descriptorSetLayout_
         createEntityComputePipelines();  // Step 9: entity_update + entity_cull + write_tlas_instances
         createMlpPipeline();         // enemy policy MLP compute pipeline (own layout: weights + IO)
@@ -1060,7 +1096,6 @@ private:
         createTimestampQueryPool();
         createCommandBuffers();
         createRecordingWorkers();  // per-worker command pools + secondary command buffers + threads
-        createPipelineCache();     // Step 10: pipeline cache for faster pipeline creation
         createSyncObjects();
     }
 
@@ -1338,7 +1373,13 @@ private:
         VkPhysicalDeviceAccelerationStructureFeaturesKHR supportedAs{};
         supportedAs.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-        supportedAs.pNext = &supportedMesh;
+        // Step 11 probe: VK_EXT_descriptor_buffer availability is logged only
+        // (no descriptor-buffer implementation in this step).
+        VkPhysicalDeviceDescriptorBufferFeaturesEXT supportedDescriptorBuffer{};
+        supportedDescriptorBuffer.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+        supportedDescriptorBuffer.pNext = &supportedMesh;
+        supportedAs.pNext = &supportedDescriptorBuffer;
         VkPhysicalDeviceRayQueryFeaturesKHR supportedRq{};
         supportedRq.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
         supportedRq.pNext = &supportedAs;
@@ -1404,7 +1445,14 @@ private:
                   << supported12.bufferDeviceAddress << "\n"
                   << "  rayTracingPipeline (feature)         = "
                   << supportedRtp.rayTracingPipeline
-                  << " (not required: inline ray query path)\n";
+                  << " (not required: inline ray query path)\n"
+                  << "  VK_EXT_descriptor_buffer (log only)  = "
+                  << (deviceExtensionSupported(physicalDevice_,
+                                              VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
+                          ? "available"
+                          : "unavailable")
+                  << " (feature=" << supportedDescriptorBuffer.descriptorBuffer
+                  << ", not enabled/used)\n";
 
         if (!rtExtensions || !supportedAs.accelerationStructure || !supportedRq.rayQuery ||
             !supported12.bufferDeviceAddress) {
@@ -1429,7 +1477,7 @@ private:
         meshShaderAvailable_ = meshExtension && supportedMesh.taskShader &&
                                supportedMesh.meshShader;
         useMeshParticles_ = meshShaderAvailable_ && !forceLegacyParticles_;
-        // Step 9: the 4096 decorative entities are drawn by the entity.task +
+        // Step 9: the decorative entities are drawn by the entity.task +
         // entity.mesh indirect pipeline, so VK_EXT_mesh_shader is required even
         // when --legacy-particles selects the old particle.vert path.
         if (!meshShaderAvailable_) {
@@ -1466,7 +1514,7 @@ private:
                   << "  maxMeshPayloadAndSharedMemorySize    = "
                   << meshProps.maxMeshPayloadAndSharedMemorySize << " bytes\n"
                   << "  particle budget                      = 1 task workgroup -> "
-                  << kParticleMeshWorkgroups << " mesh workgroups, "
+                  << particleMeshWorkgroups_ << " mesh workgroups, "
                   << kParticleMeshInvocations << " invocations x 4 vertices = "
                   << (kParticleMeshInvocations * 4) << " vertices, "
                   << (kParticleMeshInvocations * 2) << " triangles per workgroup\n";
@@ -1480,7 +1528,8 @@ private:
                 "VK_EXT_mesh_shader limits are too small for the 64-entity mesh batches");
         }
         std::cout << "  -> taskShader + meshShader available: entity.task + entity.mesh "
-                     "indirect pipeline ENABLED (4096 GPU-driven decorative entities, "
+                     "indirect pipeline ENABLED ("
+                  << entityCount_ << " GPU-driven decorative entities, "
                   << kDecorativeBatchSize << " per mesh workgroup); particle.task + "
                      "particle.mesh pipeline "
                   << (useMeshParticles_ ? "ENABLED"
@@ -1891,16 +1940,16 @@ private:
     //   binding 1 = bindless combined image sampler array with kMaxTextures slots
     //               (fragment shader, runtime-sized sampler2D[], PARTIALLY_BOUND_BIT)
     //   binding 2 = particle storage buffer (compute shader writes, particle vertex
-    //               shader reads; 16384 particles x 32 bytes)
+    //               shader reads; runtime particleCount_ x 32 bytes)
     //   binding 3 = top-level acceleration structure for VK_KHR_ray_query (sprite.frag,
     //               entity.frag, background.frag; one TLAS per frame in flight)
-    //   binding 4 = Step 9 decorative entity SSBO (4096 x EntityGPU, compute + mesh)
+    //   binding 4 = Step 9 decorative entity SSBO (entityCount_ x EntityGPU, compute + mesh)
     //   binding 5 = Step 9 visible index list (compute writes, task + mesh read)
     //   binding 6 = Step 9 indirect draw args (visibleCount + mesh task args; compute
     //               writes, task reads, vkCmdDrawMeshTasksIndirectEXT consumes it)
     //   binding 7 = Step 9 gameplay entity SSBO (6 CPU-uploaded entities, compute read)
-    //   binding 8 = Step 9 GPU-written TLAS instance buffer (4102 instances, compute
-    //               writes; TLAS build consumes it through its device address)
+    //   binding 8 = Step 9 GPU-written TLAS instance buffer (6 + entityCount_ instances,
+    //               compute writes; TLAS build consumes it through its device address)
     void createDescriptorSetLayout() {
         // Step 8/9: particle.mesh and entity.mesh read the camera UBO (binding 0),
         // so include MESH stage in those bindings. VK_EXT_mesh_shader is always
@@ -1940,8 +1989,11 @@ private:
         entityBinding.binding = 4;
         entityBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         entityBinding.descriptorCount = 1;
+        // Step 11: FRAGMENT_BIT lets floor reflections read textureIndex/flags of a
+        // hit decorative entity through its instanceCustomIndex.
         entityBinding.stageFlags =
-            VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_MESH_BIT_EXT;
+            VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_MESH_BIT_EXT |
+            VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutBinding visibleBinding{};
         visibleBinding.binding = 5;
@@ -1962,7 +2014,8 @@ private:
         gameplayBinding.binding = 7;
         gameplayBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         gameplayBinding.descriptorCount = 1;
-        gameplayBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        gameplayBinding.stageFlags =
+            VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
         VkDescriptorSetLayoutBinding tlasInstancesBinding{};
         tlasInstancesBinding.binding = 8;
@@ -2000,9 +2053,10 @@ private:
                   << kMaxTextures
                   << "] (PARTIALLY_BOUND_BIT), 2 particle SSBO (vertex+compute"
                   << (useMeshParticles_ ? "+mesh" : "")
-                  << "), 3 TLAS (fragment), 4 entity SSBO (compute+mesh), 5 visible list "
-                     "(compute+task+mesh), 6 entity indirect args (compute+task), 7 gameplay "
-                     "entity SSBO (compute), 8 GPU-written TLAS instance buffer (compute)).\n";
+                  << "), 3 TLAS (fragment), 4 entity SSBO (compute+mesh+fragment), 5 visible "
+                     "list (compute+task+mesh), 6 entity indirect args (compute+task), 7 gameplay "
+                     "entity SSBO (compute+fragment), 8 GPU-written TLAS instance buffer "
+                     "(compute)).\n";
     }
 
     static VkVertexInputBindingDescription vertexBindingDescription() {
@@ -2456,7 +2510,7 @@ private:
         if (useMeshParticles_) {
             std::cout << "Particle TASK+MESH graphics pipeline created (VK_EXT_mesh_shader: "
                          "particle.task -> "
-                      << kParticleMeshWorkgroups << " mesh workgroups x "
+                      << particleMeshWorkgroups_ << " mesh workgroups x "
                       << kParticleMeshInvocations
                       << " invocations, 4 vertices + 2 triangles per particle from SSBO, "
                          "vkCmdDrawMeshTasksEXT(1,1,1), additive blend).\n";
@@ -2466,7 +2520,7 @@ private:
         }
     }
 
-    // Step 9 (GPU-driven entities): task + mesh + fragment pipeline for the 4096
+    // Step 9 (GPU-driven entities): task + mesh + fragment pipeline for the
     // decorative entities. Drawn with ONE indirect call
     // (vkCmdDrawMeshTasksIndirectEXT) whose args come from entity_cull.comp:
     //   entity.task   -> 1 task workgroup per 64-entity batch (defensive 0-emit)
@@ -2638,7 +2692,7 @@ private:
 
         vkDestroyShaderModule(device_, compModule, nullptr);
         std::cout << "Compute pipeline created (particle.comp: " << kParticleWorkgroupSize
-                  << " invocations/workgroup, " << kParticleWorkgroups
+                  << " invocations/workgroup, " << particleWorkgroups_
                   << " workgroups/frame, " << sizeof(ComputePushConstants)
                   << "-byte push constants, same graphics+compute queue family).\n";
     }
@@ -2646,9 +2700,9 @@ private:
     // Step 9 (GPU-driven entities + GPU-written TLAS instances): three compute
     // pipelines sharing one layout (the shared descriptor set 0 with bindings
     // 4..8 + 16 bytes of compute push constants):
-    //   entity_update.comp        -> simulate 4096 decorative entities (64 x 64)
+    //   entity_update.comp        -> simulate entityCount_ decorative entities
     //   entity_cull.comp          -> 1 workgroup x 256: visible list + indirect args
-    //   write_tlas_instances.comp -> 65 x 64: 4102 VkAccelerationStructureInstanceKHR
+    //   write_tlas_instances.comp -> 6 + entityCount_ VkAccelerationStructureInstanceKHR
     void createEntityComputePipelines() {
         const VkPushConstantRange pushConstantRange{
             VK_SHADER_STAGE_COMPUTE_BIT,
@@ -2693,15 +2747,15 @@ private:
         createPipeline("shaders/write_tlas_instances.comp.spv", writeTlasPipeline_,
                        "write_tlas_instances");
         std::cout << "Entity compute pipelines created:\n"
-                  << "  entity_update        : " << kEntityUpdateWorkgroups << " x "
+                  << "  entity_update        : " << entityUpdateWorkgroups_ << " x "
                   << kEntityUpdateWorkgroupSize << " invocations ("
-                  << kDecorativeEntityCount << " decorative entities)\n"
+                  << entityCount_ << " decorative entities)\n"
                   << "  entity_cull          : 1 x " << kEntityCullWorkgroupSize
                   << " (visible list + indirect args, batch = " << kDecorativeBatchSize << ")\n"
-                  << "  write_tlas_instances : " << kTlasWriteWorkgroups << " x "
-                  << kTlasWriteWorkgroupSize << " (" << kTotalTlasInstanceCount
+                  << "  write_tlas_instances : " << tlasWriteWorkgroups_ << " x "
+                  << kTlasWriteWorkgroupSize << " (" << totalTlasInstanceCount_
                   << " instances = " << kRtEntityInstanceCount << " gameplay + "
-                  << kDecorativeEntityCount << " decorative, 16-byte push constants).\n";
+                  << entityCount_ << " decorative, 16-byte push constants).\n";
     }
 
     // Step 7 (enemy MLP): compute pipeline for mlp.comp. Own descriptor set
@@ -3161,7 +3215,7 @@ private:
     // the RX 7600) and upload the initial CPU particle set through a mapped pointer.
     // The compute shader owns the buffer content afterwards.
     void createParticleBuffer() {
-        const VkDeviceSize size = sizeof(Particle) * kParticleCount;
+        const VkDeviceSize size = sizeof(Particle) * particleCount_;
 
         VkBufferCreateInfo bufferInfo{};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -3205,10 +3259,10 @@ private:
         std::mt19937 rng(0x5EED2026u);
         std::uniform_real_distribution<float> unit(0.0f, 1.0f);
 
-        std::vector<Particle> initial(kParticleCount);
+        std::vector<Particle> initial(particleCount_);
         uint32_t plasmaCount = 0;
         uint32_t emberCount = 0;
-        for (uint32_t i = 0; i < kParticleCount; ++i) {
+        for (uint32_t i = 0; i < particleCount_; ++i) {
             Particle p{};
             p.type = (i % 5 < 3) ? 0.0f : 1.0f;  // 60% plasma (attracted), 40% embers
             if (p.type < 0.5f) {
@@ -3238,7 +3292,7 @@ private:
         vkUnmapMemory(device_, particleBufferMemory_);
 
         const bool deviceLocal = (memoryFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-        std::cout << "Particle SSBO created: " << kParticleCount << " particles x "
+        std::cout << "Particle SSBO created: " << particleCount_ << " particles x "
                   << sizeof(Particle) << " bytes = " << size << " bytes (" << plasmaCount
                   << " plasma + " << emberCount << " embers), memory = HOST_VISIBLE | "
                   << "HOST_COHERENT" << (deviceLocal ? " | DEVICE_LOCAL" : " (fallback: no DEVICE_LOCAL type)")
@@ -3247,11 +3301,12 @@ private:
 
     // ---------------------------------------------------------------- GPU-driven entities (step 9)
 
-    // Step 9: buffers for the 4096 GPU-driven decorative entities and the
+    // Step 9: buffers for the runtime-sized GPU-driven decorative entities and the
     // GPU-written TLAS instance data.
-    //   entityBuffer_          (set 0 binding 4): 4096 x EntityGPU (256 KiB), state kept
-    //                          entirely on the GPU (simulated by entity_update.comp)
-    //   visibleEntityBuffer_   (set 0 binding 5): 4096 x uint32 visible index list
+    //   entityBuffer_          (set 0 binding 4): entityCount_ x EntityGPU (256 KiB at
+    //                          the 4096 default), state kept entirely on the GPU
+    //                          (simulated by entity_update.comp)
+    //   visibleEntityBuffer_   (set 0 binding 5): entityCount_ x uint32 visible index list
     //   entityArgsBuffer_      (set 0 binding 6): 32 B: indirect mesh args at offset 0 +
     //                          visibleCount at offset 12; STORAGE + TRANSFER_DST/SRC + INDIRECT
     //   entityArgsStaging_[i]  : 32 B host-coherent readback per frame slot (visibleCount)
@@ -3266,8 +3321,8 @@ private:
             return tryFindMemoryType(typeBits, flags);
         };
 
-        // ---- 4096 decorative entities (SSBO, initial state uploaded once) --------
-        const VkDeviceSize entityBytes = sizeof(EntityGPU) * kDecorativeEntityCount;
+        // ---- decorative entities (SSBO, initial state uploaded once) -----------
+        const VkDeviceSize entityBytes = sizeof(EntityGPU) * entityCount_;
         {
             VkBufferCreateInfo bufferInfo{};
             bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -3305,8 +3360,8 @@ private:
             const ViewBounds bounds = viewBounds();
             std::mt19937 rng(0xE1701E5u);
             std::uniform_real_distribution<float> unit(0.0f, 1.0f);
-            std::vector<EntityGPU> initial(kDecorativeEntityCount);
-            for (uint32_t i = 0; i < kDecorativeEntityCount; ++i) {
+            std::vector<EntityGPU> initial(entityCount_);
+            for (uint32_t i = 0; i < entityCount_; ++i) {
                 EntityGPU e{};
                 e.pos = {(unit(rng) * 2.0f - 1.0f) * bounds.halfWidth * 0.92f,
                          (unit(rng) * 2.0f - 1.0f) * bounds.halfHeight * 0.92f};
@@ -3330,7 +3385,7 @@ private:
 
             const bool deviceLocal =
                 (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
-            std::cout << "Entity SSBO created: " << kDecorativeEntityCount << " x "
+            std::cout << "Entity SSBO created: " << entityCount_ << " x "
                       << sizeof(EntityGPU) << " bytes = " << entityBytes
                       << " bytes (pos/vel/rot/rotSpeed/scale/textureIndex/flags), memory = "
                          "HOST_VISIBLE | HOST_COHERENT"
@@ -3339,7 +3394,7 @@ private:
         }
 
         // ---- visible index list + indirect args (device local) -------------------
-        createBuffer(sizeof(uint32_t) * kDecorativeEntityCount,
+        createBuffer(sizeof(uint32_t) * entityCount_,
                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, visibleEntityBuffer_,
                      visibleEntityBufferMemory_);
@@ -3405,7 +3460,7 @@ private:
             std::memset(gameplayEntityMapped_[slot], 0, static_cast<size_t>(gameplayBytes));
         }
         std::cout << "Entity buffers created: visible list "
-                  << (sizeof(uint32_t) * kDecorativeEntityCount)
+                  << (sizeof(uint32_t) * entityCount_)
                   << " bytes + indirect args " << sizeof(EntityDrawArgs)
                   << " bytes (STORAGE | TRANSFER_DST | TRANSFER_SRC | INDIRECT, DEVICE_LOCAL, "
                      "vkCmdFillBuffer-cleared every frame) + "
@@ -3535,8 +3590,9 @@ private:
               "vkCreateQueryPool");
         std::cout << "Timestamp query pool created (" << kTimestampQueryCount << " queries = "
                   << kMaxFramesInFlight << " slots x " << kStageCount << " stages x 2 ("
-                  << kParticleCount << " particles compute, entity_update, entity_cull, "
-                     "write_tlas_instances, TLAS build) + 2 MLP inference, "
+                  << particleCount_ << " particles compute, entity_update, entity_cull, "
+                     "write_tlas_instances, TLAS build, fragment/RT, mesh/RT) + 2 MLP "
+                     "inference, "
                   << validBits << " valid bits, timestampPeriod = " << timestampPeriodNs_
                   << " ns/tick).\n";
     }
@@ -3548,13 +3604,28 @@ private:
             case kStageEntityCull: return "entity_cull";
             case kStageWriteTlas: return "write_tlas_instances";
             case kStageTlasBuild: return "tlas_build";
+            case kStageFragment: return "fragment_rt";
+            case kStageMesh: return "mesh_rt";
             default: return "?";
         }
     }
 
-    // Step 9: reads the 5 start/end timestamp pairs + the visibleCount readback of the
-    // frame that previously used `slot` (its fence has just been waited on), updates
-    // per-stage statistics and logs every stage every kStageLogInterval frames.
+    static const char* cpuPhaseName(uint32_t phase) {
+        switch (phase) {
+            case kCpuPhaseSetup: return "setup";
+            case kCpuPhaseFenceWait: return "fence_wait";
+            case kCpuPhaseAcquire: return "acquire";
+            case kCpuPhaseRecord: return "record";
+            case kCpuPhaseSubmit: return "submit";
+            case kCpuPhasePresent: return "present";
+            case kCpuPhaseFrame: return "frame";
+            default: return "?";
+        }
+    }
+
+    // Step 9/11: reads all 7 start/end timestamp pairs + the visibleCount readback of
+    // the frame that previously used `slot` (its fence has just been waited on),
+    // updates per-stage statistics and logs every stage every kStageLogInterval frames.
     void collectStageTimings(uint32_t slot) {
         if (slotFrameNumber_[slot] == 0) {
             return;
@@ -3613,6 +3684,13 @@ private:
                 const double fps = elapsedWall > 1e-6
                                        ? static_cast<double>(framesSubmitted_) / elapsedWall
                                        : 0.0;
+                // fragment_rt and mesh_rt both measure the render pass span (two stages
+                // executing in parallel), so the GPU total counts that pass once.
+                double gpuTotalMs = 0.0;
+                for (uint32_t stage = 0; stage < kStageFragment; ++stage) {
+                    gpuTotalMs += ms[stage];
+                }
+                gpuTotalMs += std::max(ms[kStageFragment], ms[kStageMesh]);
                 std::cout << "[Step 9] frame " << frameNumber << ": "
                           << stageName(kStageParticleCompute) << "=" << std::fixed
                           << std::setprecision(3) << ms[kStageParticleCompute] << " ms, "
@@ -3621,11 +3699,15 @@ private:
                           << ms[kStageEntityCull] << " ms, " << stageName(kStageWriteTlas)
                           << "=" << ms[kStageWriteTlas] << " ms, "
                           << stageName(kStageTlasBuild) << "=" << ms[kStageTlasBuild]
-                          << " ms (GPU) | visible=" << visibleCount << "/"
-                          << kDecorativeEntityCount << ", TLAS=" << kTotalTlasInstanceCount
-                          << " instances (" << kRtEntityInstanceCount << " gameplay + "
-                          << kDecorativeEntityCount << " decorative), FPS="
-                          << std::setprecision(1) << fps
+                          << " ms, " << stageName(kStageFragment) << "=" << ms[kStageFragment]
+                          << " ms, " << stageName(kStageMesh) << "=" << ms[kStageMesh]
+                          << " ms | GPU total=" << gpuTotalMs << " ms (GPU) | visible="
+                          << visibleCount << "/" << entityCount_
+                          << ", TLAS=" << totalTlasInstanceCount_ << " instances ("
+                          << kRtEntityInstanceCount << " gameplay + " << entityCount_
+                          << " decorative), rt=" << rtSamples_ << " shadow ray(s)/pixel"
+                          << (reflections_ ? " + floor reflections" : "")
+                          << ", FPS=" << std::setprecision(1) << fps
                           << std::defaultfloat << std::setprecision(6) << "\n";
             }
         }
@@ -3971,6 +4053,16 @@ private:
         vkGetPhysicalDeviceProperties2(physicalDevice_, &properties2);
         rtScratchAlignment_ =
             std::max(1u, asProperties.minAccelerationStructureScratchOffsetAlignment);
+        if (asProperties.maxInstanceCount < totalTlasInstanceCount_) {
+            throw std::runtime_error(
+                "TLAS instance count exceeds VkPhysicalDeviceAccelerationStructurePropertiesKHR::maxInstanceCount");
+        }
+        std::cout << "Acceleration structure properties (probe): maxInstanceCount = "
+                  << asProperties.maxInstanceCount
+                  << ", minAccelerationStructureScratchOffsetAlignment = "
+                  << asProperties.minAccelerationStructureScratchOffsetAlignment
+                  << " (aligned scratch = " << rtScratchAlignment_
+                  << "), requested TLAS instances = " << totalTlasInstanceCount_ << ".\n";
 
         // ---- BLAS -------------------------------------------------------------
         const VkDeviceSize vertexBytes = sizeof(RtVertex) * kRtBoxVertices.size();
@@ -4056,13 +4148,14 @@ private:
         blasAddress_ = accelerationStructureAddress(blas_);
 
         // ---- TLAS slots ---------------------------------------------------------
-        // Step 9: the TLAS holds kTotalTlasInstanceCount = 4102 instances (6 gameplay
-        // + 4096 decorative). Its instance buffer is device-local and written every
-        // frame by write_tlas_instances.comp, so it needs STORAGE_BUFFER usage on top
-        // of ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY (the helper adds
-        // SHADER_DEVICE_ADDRESS); the TLAS build consumes it by device address.
+        // Step 9/11: the TLAS holds 6 gameplay + entityCount_ decorative
+        // instances (default 4096 -> 4102). Its instance buffer is device-local and
+        // written every frame by write_tlas_instances.comp, so it needs
+        // STORAGE_BUFFER usage on top of ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY
+        // (the helper adds SHADER_DEVICE_ADDRESS); the TLAS build consumes it by
+        // device address.
         const VkDeviceSize instanceBytes =
-            sizeof(VkAccelerationStructureInstanceKHR) * kTotalTlasInstanceCount;
+            sizeof(VkAccelerationStructureInstanceKHR) * totalTlasInstanceCount_;
 
         VkAccelerationStructureGeometryInstancesDataKHR instancesData{};
         instancesData.sType =
@@ -4086,7 +4179,7 @@ private:
         VkAccelerationStructureBuildSizesInfoKHR tlasSizes{};
         tlasSizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
         rt_.getBuildSizes(device_, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-                          &tlasBuild, &kTotalTlasInstanceCount, &tlasSizes);
+                          &tlasBuild, &totalTlasInstanceCount_, &tlasSizes);
         tlasSize_ = tlasSizes.accelerationStructureSize;
         tlasScratchSize_ = tlasSizes.buildScratchSize;
         tlasScratchAllocationSize_ = tlasScratchSize_ + rtScratchAlignment_;
@@ -4121,38 +4214,62 @@ private:
         }
 
         std::cout << "Ray tracing acceleration structures created:\n"
-                  << "  BLAS: unit thin box (sprite quad extruded, " << kRtBoxPrimitiveCount
+                  << "  BLAS: unit box (sprite footprint extruded from z = "
+                  << (-0.5f * kRtBoxThickness) << " below the floor to z = +scale * "
+                  << kRtBoxReflectionScale << " above it, " << kRtBoxPrimitiveCount
                   << " triangles, " << kRtBoxVertices.size() << " vertices), " << blasSize_
                   << " bytes, scratch " << blasSizes.buildScratchSize
                   << " bytes, deviceAddress = 0x" << std::hex << blasAddress_ << std::dec
                   << "\n"
                   << "  TLAS: " << kMaxFramesInFlight
-                  << " slots (1 per frame in flight), " << kTotalTlasInstanceCount
+                  << " slots (1 per frame in flight), " << totalTlasInstanceCount_
                   << " instances each (" << kRtEntityInstanceCount << " gameplay + "
-                  << kDecorativeEntityCount << " GPU-driven decorative), instance buffer "
+                  << entityCount_ << " GPU-driven decorative), instance buffer "
                   << instanceBytes
                   << " bytes (DEVICE_LOCAL, AS_BUILD_INPUT | STORAGE | DEVICE_ADDRESS, written "
                      "by write_tlas_instances.comp), "
                   << tlasSize_ << " bytes each, scratch " << tlasScratchSize_
-                  << " bytes each, rebuilt every frame\n"
+                  << " bytes each, first frame/slot BUILD then UPDATE every frame\n"
                   << "  scratch offset alignment = " << rtScratchAlignment_ << " bytes\n";
+        // Step 11: reflection ray budget on the floor (background.frag). The main
+        // planar reflection ray is always present with --reflections; small shadow
+        // sample counts (1 or 2) add 2 or 1 fixed-roughness blur rays respectively.
+        const uint32_t reflectionExtraRays =
+            reflections_ ? std::min(kMaxReflectionBlurRays,
+                                    rtSamples_ == 1 ? 2u : (rtSamples_ == 2 ? 1u : 0u))
+                         : 0u;
+        const uint32_t reflectionTotalRays = 1u + reflectionExtraRays;
         std::cout << "[RT] active mode: VK_KHR_ray_query (inline ray query in fragment "
-                     "shaders, 1 ray/pixel, no ray tracing pipeline):\n"
-                     "     sprite.frag     -> per-pixel shadow ray + 2D direct lighting "
-                     "toward the orbiting light\n"
-                     "     entity.frag     -> per-pixel shadow ray for the 4096 decorative "
-                     "entities\n"
-                     "     background.frag -> per-pixel shadow ray on the floor ("
-                  << kTotalTlasInstanceCount << " instances in the TLAS: "
-                  << kRtEntityInstanceCount << " gameplay + " << kDecorativeEntityCount
-                  << " decorative)\n";
+                     "shaders):\n"
+                     "     shadows    : " << rtSamples_ << " shadow ray(s)/pixel"
+                  << (rtSamples_ > 1
+                          ? " jittered over the light disk (fixed per-pixel hash)"
+                          : " (center sample, 1-ray/pixel A/B baseline)")
+                  << "\n"
+                     "     reflections: "
+                  << (reflections_
+                          ? (std::to_string(reflectionTotalRays) +
+                             " ray(s)/floor pixel (1 planar reflection off z = 0 into the "
+                             "extruded box walls" +
+                             (reflectionExtraRays > 0
+                                  ? " + " + std::to_string(reflectionExtraRays) +
+                                        " fixed-roughness blur ray(s) for --rt-samples " +
+                                        std::to_string(rtSamples_)
+                                  : "") +
+                             ")")
+                          : std::string("off (--reflections to enable floor reflections)"))
+                  << "\n"
+                     "     geometry   : sprite.frag (gameplay sprites), entity.frag (" << entityCount_
+                  << " decorative entities), background.frag (floor, TLAS "
+                  << totalTlasInstanceCount_ << " instances: " << kRtEntityInstanceCount
+                  << " gameplay + " << entityCount_ << " decorative)\n";
     }
 
     // Step 9: upload the 6 gameplay entities (player + 4 FSM/MLP enemies + object,
     // still simulated on the CPU) into this frame slot's small gameplay SSBO. The
     // CPU no longer writes any TLAS instance: write_tlas_instances.comp merges
-    // these 6 entries with the 4096 GPU-driven entities and writes all 4102
-    // VkAccelerationStructureInstanceKHR into the TLAS instance buffer. Called
+    // these 6 entries with the entityCount_ GPU-driven entities and writes all
+    // 6 + entityCount_ VkAccelerationStructureInstanceKHR into the TLAS instance buffer. Called
     // after the slot's fence was waited on, so overwriting the slot is safe.
     void uploadGameplayEntities(uint32_t frameIndex) {
         auto* gameplay = static_cast<EntityGPU*>(gameplayEntityMapped_[frameIndex]);
@@ -4190,7 +4307,8 @@ private:
         }
         std::cout << "Uniform buffers created: " << kMaxFramesInFlight << " x "
                   << bufferSize
-                  << " bytes (camera viewProj + orbiting light, 1 update/frame).\n";
+                  << " bytes (camera viewProj + orbiting light + RT params [rtSamples, "
+                     "reflections, lightDiskRadius, time], 1 update/frame).\n";
     }
 
     void createDescriptorPool() {
@@ -4258,19 +4376,19 @@ private:
         VkDescriptorBufferInfo particleInfo{};
         particleInfo.buffer = particleBuffer_;
         particleInfo.offset = 0;
-        particleInfo.range = sizeof(Particle) * kParticleCount;
+        particleInfo.range = sizeof(Particle) * particleCount_;
 
         // Step 9 shared entity buffers (bindings 4, 5, 6): same buffer for both frame
         // slots; access is ordered on the single queue by the barriers in the primary.
         VkDescriptorBufferInfo entityInfo{};
         entityInfo.buffer = entityBuffer_;
         entityInfo.offset = 0;
-        entityInfo.range = sizeof(EntityGPU) * kDecorativeEntityCount;
+        entityInfo.range = sizeof(EntityGPU) * entityCount_;
 
         VkDescriptorBufferInfo visibleInfo{};
         visibleInfo.buffer = visibleEntityBuffer_;
         visibleInfo.offset = 0;
-        visibleInfo.range = sizeof(uint32_t) * kDecorativeEntityCount;
+        visibleInfo.range = sizeof(uint32_t) * entityCount_;
 
         VkDescriptorBufferInfo argsInfo{};
         argsInfo.buffer = entityArgsBuffer_;
@@ -4294,7 +4412,7 @@ private:
             tlasInstancesInfo.buffer = tlasSlots_[i].instancesBuffer;
             tlasInstancesInfo.offset = 0;
             tlasInstancesInfo.range =
-                sizeof(VkAccelerationStructureInstanceKHR) * kTotalTlasInstanceCount;
+                sizeof(VkAccelerationStructureInstanceKHR) * totalTlasInstanceCount_;
 
             // Binding 3: this frame slot's TLAS (written by vkCmdBuildAccelerationStructuresKHR
             // in the same command buffer, read by the fragment shaders' ray queries).
@@ -4353,7 +4471,7 @@ private:
                   << " bytes) + entity args (" << argsInfo.range << " bytes) + gameplay SSBO ("
                   << (sizeof(EntityGPU) * kRtEntityInstanceCount)
                   << " bytes/slot) + TLAS instance buffer ("
-                  << (sizeof(VkAccelerationStructureInstanceKHR) * kTotalTlasInstanceCount)
+                  << (sizeof(VkAccelerationStructureInstanceKHR) * totalTlasInstanceCount_)
                   << " bytes/slot), "
                   << (kMaxTextures - textures_.size()) << " texture slots left unbound).\n";
     }
@@ -4517,9 +4635,14 @@ private:
             }
 
             std::exception_ptr error;
+            double recordMs = 0.0;
             try {
+                const auto recordStart = std::chrono::steady_clock::now();
                 recordSecondaryCommandBuffer(commandBuffer, imageIndex, frameIndex,
                                              workerIndex);
+                recordMs = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - recordStart)
+                               .count();
             } catch (...) {
                 error = std::current_exception();
             }
@@ -4527,6 +4650,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(worker.mutex);
                 worker.error = error;
+                worker.lastRecordMs = recordMs;
                 worker.done = true;
             }
             worker.cv.notify_all();
@@ -4557,21 +4681,190 @@ private:
     // Step 8: wait until both secondaries for this frame are recorded, rethrow a
     // worker-side recording error on the main thread, and collect timing stats.
     void waitForRecordingWorkers() {
+        double workerRecordSumMs = 0.0;
         for (RecordingWorker& worker : recordingWorkers_) {
             std::exception_ptr error;
+            double recordMs = 0.0;
             {
                 std::unique_lock<std::mutex> lock(worker.mutex);
                 worker.cv.wait(lock, [&] { return worker.done; });
                 error = worker.error;
+                recordMs = worker.lastRecordMs;
             }
+            workerRecordSumMs += recordMs;
             if (error) {
                 std::rethrow_exception(error);
             }
         }
+        cpuLastWorkerAvgMs_ = workerRecordSumMs / static_cast<double>(kRecordingWorkerCount);
         const double elapsedMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - recordingWindowStart_).count();
         recordingWindowMsSum_ += elapsedMs;
         recordingWindowSamples_ += 1;
+    }
+
+    static double elapsedMs(std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - start)
+            .count();
+    }
+
+    // Step 11 CPU frame profiling: called once per main-loop iteration after render().
+    // Accumulates every phase into the current 60-frame window and the overall run,
+    // logs a window line every kStageLogInterval frames (--no-vsync included).
+    void recordCpuProfileFrame(double frameMs) {
+        cpuLastMs_[kCpuPhaseFrame] = frameMs;
+        for (uint32_t phase = 0; phase < kCpuPhaseCount; ++phase) {
+            cpuWindowSumMs_[phase] += cpuLastMs_[phase];
+            cpuOverallSumMs_[phase] += cpuLastMs_[phase];
+        }
+        cpuWorkerWindowSumMs_ += cpuLastWorkerAvgMs_;
+        cpuWorkerOverallSumMs_ += cpuLastWorkerAvgMs_;
+        ++cpuWindowFrames_;
+        ++cpuOverallFrames_;
+
+        if (cpuWindowFrames_ >= kStageLogInterval) {
+            const double now = glfwGetTime();
+            const double windowSeconds = std::max(cpuWindowStartTime_ > 0.0
+                                                      ? now - cpuWindowStartTime_
+                                                      : 0.0,
+                                                  1e-6);
+            const double frames = static_cast<double>(cpuWindowFrames_);
+            auto avg = [&](uint32_t phase) {
+                return cpuWindowSumMs_[phase] / frames;
+            };
+            std::cout << "[Step 11 CPU] frame " << framesSubmitted_
+                      << ": CPU frame=" << std::fixed << std::setprecision(3)
+                      << avg(kCpuPhaseFrame) << " ms (setup=" << avg(kCpuPhaseSetup)
+                      << ", fence_wait=" << avg(kCpuPhaseFenceWait)
+                      << ", acquire=" << avg(kCpuPhaseAcquire)
+                      << ", record=" << avg(kCpuPhaseRecord)
+                      << " [workers avg=" << (cpuWorkerWindowSumMs_ / frames)
+                      << "], submit=" << avg(kCpuPhaseSubmit)
+                      << ", present=" << avg(kCpuPhasePresent) << "), window "
+                      << std::setprecision(1) << (frames / windowSeconds)
+                      << " FPS (wall)\n"
+                      << std::defaultfloat << std::setprecision(6);
+            cpuWindowSumMs_.fill(0.0);
+            cpuWorkerWindowSumMs_ = 0.0;
+            cpuWindowFrames_ = 0;
+            cpuWindowStartTime_ = now;
+        }
+    }
+
+    // Step 11 summary: average CPU phases + GPU stage total + computed bottleneck.
+    void logCpuProfileSummary(double elapsedSeconds) {
+        if (cpuOverallFrames_ == 0) {
+            return;
+        }
+        const double frames = static_cast<double>(cpuOverallFrames_);
+        auto avgCpu = [&](uint32_t phase) {
+            return cpuOverallSumMs_[phase] / frames;
+        };
+        const double cpuFrameAvg = avgCpu(kCpuPhaseFrame);
+        const double workerAvg = cpuWorkerOverallSumMs_ / frames;
+
+        double gpuComputeAvg = 0.0;
+        double gpuPassAvg = 0.0;
+        uint64_t gpuSamples = 0;
+        if (stageStats_[kStageFragment].samples > 0) {
+            gpuSamples = stageStats_[kStageFragment].samples;
+            for (uint32_t stage = 0; stage < kStageFragment; ++stage) {
+                const StageTimingStats& stats = stageStats_[stage];
+                if (stats.samples > 0) {
+                    gpuComputeAvg += stats.sum / static_cast<double>(stats.samples);
+                }
+            }
+            const StageTimingStats& fragStats = stageStats_[kStageFragment];
+            const StageTimingStats& meshStats = stageStats_[kStageMesh];
+            const double fragAvg = fragStats.samples > 0
+                                       ? fragStats.sum / static_cast<double>(fragStats.samples)
+                                       : 0.0;
+            const double meshAvg = meshStats.samples > 0
+                                       ? meshStats.sum / static_cast<double>(meshStats.samples)
+                                       : 0.0;
+            gpuPassAvg = std::max(fragAvg, meshAvg);
+        }
+        const double gpuTotalAvg = gpuComputeAvg + gpuPassAvg;
+
+        const double presentAvg = avgCpu(kCpuPhasePresent);
+        // CPU work outside vkQueuePresentKHR: with --no-vsync, present time is
+        // inflated whenever the swapchain queue backs up on unfinished GPU work,
+        // so the honest CPU-vs-GPU comparison uses the non-present CPU work.
+        const double cpuNonPresentAvg = std::max(cpuFrameAvg - presentAvg, 0.0);
+        uint32_t topCpuPhase = kCpuPhaseSetup;
+        uint32_t topNonPresentPhase = kCpuPhaseSetup;
+        for (uint32_t phase = kCpuPhaseSetup; phase <= kCpuPhasePresent; ++phase) {
+            if (avgCpu(phase) > avgCpu(topCpuPhase)) {
+                topCpuPhase = phase;
+            }
+        }
+        for (uint32_t phase = kCpuPhaseSetup; phase <= kCpuPhaseSubmit; ++phase) {
+            if (avgCpu(phase) > avgCpu(topNonPresentPhase)) {
+                topNonPresentPhase = phase;
+            }
+        }
+        const double wallSeconds = std::max(elapsedSeconds, 1e-9);
+        const double wallFps = static_cast<double>(cpuOverallFrames_) / wallSeconds;
+        std::cout << "Step 11 CPU profile summary (" << cpuOverallFrames_ << " frames):\n"
+                  << "  CPU frame avg " << std::fixed << std::setprecision(3) << cpuFrameAvg
+                  << " ms = setup " << avgCpu(kCpuPhaseSetup) << " + fence_wait "
+                  << avgCpu(kCpuPhaseFenceWait) << " + acquire " << avgCpu(kCpuPhaseAcquire)
+                  << " + record " << avgCpu(kCpuPhaseRecord) << " (workers " << workerAvg
+                  << ") + submit " << avgCpu(kCpuPhaseSubmit) << " + present " << presentAvg
+                  << " ms; CPU non-present " << cpuNonPresentAvg << " ms; wall " << wallFps
+                  << " FPS.\n";
+        if (gpuSamples > 0) {
+            std::cout << "  GPU total avg " << gpuTotalAvg << " ms = compute stages "
+                      << gpuComputeAvg << " + render pass (max(fragment_rt, mesh_rt)) "
+                      << gpuPassAvg << " ms (" << gpuSamples
+                      << " timestamp samples; fragment_rt and mesh_rt both bracket the render pass "
+                         "and are counted once).\n";
+        } else {
+            std::cout << "  GPU total avg: unavailable (timestamp queries unsupported).\n";
+        }
+        const double topMs = avgCpu(topCpuPhase);
+        const double topShare = cpuFrameAvg > 1e-9 ? 100.0 * topMs / cpuFrameAvg : 0.0;
+        const double topNonPresentMs = avgCpu(topNonPresentPhase);
+        const char* topNonPresentName = cpuPhaseName(topNonPresentPhase);
+        if (!noVsync_) {
+            std::cout << "  Bottleneck: vsync-paced (present-pacing " << presentAvg
+                      << " ms of the " << cpuFrameAvg << " ms frame; wall " << wallFps
+                      << " FPS); GPU total " << gpuTotalAvg << " ms vs CPU non-present "
+                      << cpuNonPresentAvg << " ms (largest non-present phase " << topNonPresentName
+                      << "=" << topNonPresentMs
+                      << " ms). Use --no-vsync to expose real CPU/GPU headroom.\n";
+        } else if (gpuSamples > 0 && gpuTotalAvg > 0.0 &&
+                   cpuNonPresentAvg > gpuTotalAvg * 1.15 && cpuNonPresentAvg > 0.0) {
+            std::cout << "  Bottleneck: CPU-bound (CPU non-present " << cpuNonPresentAvg
+                      << " ms > GPU total " << gpuTotalAvg
+                      << " ms); largest non-present CPU phase " << topNonPresentName << "="
+                      << topNonPresentMs << " ms (record includes waiting for worker secondaries: "
+                      << workerAvg << " ms worker avg) + present " << presentAvg
+                      << " ms. --no-vsync headroom is limited by the CPU submission/recording path "
+                         "(record+workers, submit, acquire) and present overhead, not GPU stage time.\n";
+        } else if (gpuSamples > 0 && gpuTotalAvg > 0.0 &&
+                   gpuTotalAvg > cpuNonPresentAvg * 1.15) {
+            std::cout << "  Bottleneck: GPU-bound (GPU total " << gpuTotalAvg
+                      << " ms > CPU non-present " << cpuNonPresentAvg
+                      << " ms); vkQueuePresentKHR " << presentAvg
+                      << " ms is mostly swapchain back-pressure waiting for the GPU; largest "
+                         "non-present CPU phase "
+                      << topNonPresentName << "=" << topNonPresentMs
+                      << " ms. --no-vsync headroom is limited by the GPU render pass (fragment "
+                         "RT shadow/reflection rays + mesh), not CPU submission.\n";
+        } else {
+            std::cout << "  Bottleneck: balanced (GPU total " << gpuTotalAvg
+                      << " ms vs CPU non-present " << cpuNonPresentAvg
+                      << " ms within 15%); CPU frame " << cpuFrameAvg << " ms = non-present work + "
+                      << presentAvg << " ms present; largest CPU phase " << cpuPhaseName(topCpuPhase)
+                      << "=" << topMs << " ms (" << std::setprecision(1) << topShare
+                      << "% of CPU frame), largest non-present phase " << topNonPresentName << "="
+                      << topNonPresentMs
+                      << " ms. --no-vsync headroom is shared by the GPU render pass and the CPU "
+                         "record/present path.\n";
+        }
+        std::cout << std::defaultfloat << std::setprecision(6);
     }
 
     // Step 8: stop and join the worker threads (called from cleanup before the
@@ -4772,6 +5065,10 @@ private:
         CameraUBO ubo{};
         ubo.viewProj = multiply(projection, view);
         ubo.light = uboLight_;
+        // Step 11: RT parameters (x = shadow ray count, y = reflections enabled,
+        // z = light disk radius for soft shadows, w = simulation time).
+        ubo.rtParams = {static_cast<float>(rtSamples_), reflections_ ? 1.0f : 0.0f,
+                        kLightDiskRadius, simulationTime_};
         std::memcpy(uniformBuffersMapped_[frameIndex], &ubo, sizeof(ubo));
     }
 
@@ -4786,8 +5083,8 @@ private:
     // ---------------------------------------------------------------- recording + drawing
 
     // Step 5 + 8 + 9: record one worker's secondary command buffer. Both secondaries
-    // continue our render pass; worker 0 draws the RT background + the 4096
-    // GPU-driven decorative entities (one vkCmdDrawMeshTasksIndirectEXT) + gameplay
+    // continue our render pass; worker 0 draws the RT background + the decorative
+    // GPU-driven entities (one vkCmdDrawMeshTasksIndirectEXT) + gameplay
     // entities[0..2], worker 1 draws gameplay entities[3..5] + the particle draw
     // (task/mesh or legacy instanced). Viewport/scissor are dynamic, so every
     // secondary records its own values (not inherited from the primary buffer).
@@ -4864,7 +5161,7 @@ private:
                                     &descriptorSets_[frameIndex], 0, nullptr);
             vkCmdDraw(commandBuffer, 3, 1, 0, 0);
 
-            // Step 9: 4096 GPU-driven decorative entities in ONE indirect task+mesh
+            // Step 9: all GPU-driven decorative entities in ONE indirect task+mesh
             // draw (after the floor, before the gameplay sprites so player/enemies
             // stay on top). The indirect args (groupCountX = ceil(visible / 64))
             // and visible list were written by entity_cull.comp in the primary
@@ -4894,14 +5191,14 @@ private:
                                     &descriptorSets_[frameIndex], 0, nullptr);
             if (useMeshParticles_) {
                 const ParticleMeshPushConstants particlePush{
-                    kParticleCount, kParticleMeshWorkgroups};
+                    particleCount_, particleMeshWorkgroups_};
                 vkCmdPushConstants(commandBuffer, particlePipelineLayout_,
                                    VK_SHADER_STAGE_TASK_BIT_EXT, 0,
                                    sizeof(particlePush), &particlePush);
-                // 1 task workgroup -> EmitMeshTasksEXT(kParticleMeshWorkgroups, 1, 1).
+                // 1 task workgroup -> EmitMeshTasksEXT(particleMeshWorkgroups_, 1, 1).
                 cmdDrawMeshTasks_(commandBuffer, 1, 1, 1);
             } else {
-                vkCmdDraw(commandBuffer, 4, kParticleCount, 0, 0);
+                vkCmdDraw(commandBuffer, 4, particleCount_, 0, 0);
             }
         }
 
@@ -5011,7 +5308,7 @@ private:
                                 &descriptorSets_[frameIndex], 0, nullptr);
         vkCmdPushConstants(commandBuffer, computePipelineLayout_,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(computePush), &computePush);
-        vkCmdDispatch(commandBuffer, kParticleWorkgroups, 1, 1);
+        vkCmdDispatch(commandBuffer, particleWorkgroups_, 1, 1);
         writeStageTimestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kStageParticleCompute,
                             true);
 
@@ -5024,7 +5321,7 @@ private:
                              particleConsumerStage, 0, 1,
                              &particleBarrier, 0, nullptr, 0, nullptr);
 
-        // ---- Compute pass 2 (step 9): simulate the 4096 decorative entities -------
+        // ---- Compute pass 2 (step 9): simulate the entityCount_ decorative entities -
         // entity_update.comp: pos += vel*dt, rot += rotSpeed*dt, bounce off the view
         // bounds with the rotating-sprite safety radius, write back to the SSBO.
         // Runs on the graphics queue before the render pass, same as particles.
@@ -5041,7 +5338,7 @@ private:
         vkCmdPushConstants(commandBuffer, entityComputePipelineLayout_,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(updatePush),
                            &updatePush);
-        vkCmdDispatch(commandBuffer, kEntityUpdateWorkgroups, 1, 1);
+        vkCmdDispatch(commandBuffer, entityUpdateWorkgroups_, 1, 1);
         writeStageTimestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kStageEntityUpdate,
                             true);
 
@@ -5055,7 +5352,7 @@ private:
                              &entityRawBarrier, 0, nullptr, 0, nullptr);
 
         // ---- Compute pass 3 (step 9): cull visible entities + write indirect args -
-        // entity_cull.comp: 1 workgroup of 256 loops over all 4096 entities, appends
+        // entity_cull.comp: 1 workgroup of 256 loops over all entityCount_ entities, appends
         // visible indices through a shared-memory atomic, then writes
         // {ceil(visible/64), 1, 1} to args[0..11] and visibleCount to args[12].
         EntityCullPushConstants cullPush{};
@@ -5091,10 +5388,10 @@ private:
         vkCmdCopyBuffer(commandBuffer, entityArgsBuffer_,
                         entityArgsStagingBuffers_[frameIndex], 1, &visibleCountCopy);
 
-        // ---- Compute pass 4 (step 9): GPU writes all 4102 TLAS instances ----------
+        // ---- Compute pass 4 (step 9): GPU writes all 6 + K TLAS instances -----------
         // write_tlas_instances.comp reads the 6 gameplay entities (binding 7, uploaded
-        // by the CPU into this slot's SSBO) + the 4096 decorative entities (binding 4,
-        // just simulated) and writes 4102 VkAccelerationStructureInstanceKHR (64 B)
+        // by the CPU into this slot's SSBO) + the entityCount_ decorative entities
+        // (binding 4, just simulated) and writes 6 + K VkAccelerationStructureInstanceKHR
         // into this slot's TLAS instance buffer (binding 8, DEVICE_LOCAL, also a TLAS
         // build input + shader device address).
         TlasWritePushConstants tlasPush{};
@@ -5103,7 +5400,7 @@ private:
         tlasPush.blasAddressHi =
             static_cast<uint32_t>(static_cast<uint64_t>(blasAddress_) >> 32);
         tlasPush.gameplayCount = kRtEntityInstanceCount;
-        tlasPush.totalCount = kTotalTlasInstanceCount;
+        tlasPush.totalCount = totalTlasInstanceCount_;
         writeStageTimestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kStageWriteTlas, false);
         vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                           writeTlasPipeline_);
@@ -5112,7 +5409,7 @@ private:
                                 &descriptorSets_[frameIndex], 0, nullptr);
         vkCmdPushConstants(commandBuffer, entityComputePipelineLayout_,
                            VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(tlasPush), &tlasPush);
-        vkCmdDispatch(commandBuffer, kTlasWriteWorkgroups, 1, 1);
+        vkCmdDispatch(commandBuffer, tlasWriteWorkgroups_, 1, 1);
         writeStageTimestamp(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kStageWriteTlas, true);
 
         // RAW: compute writes the TLAS instance buffer -> acceleration structure build
@@ -5126,7 +5423,7 @@ private:
                              0, 1, &tlasInputBarrier, 0, nullptr, 0, nullptr);
 
         // ---- Ray tracing (step 6 + 9): rebuild this frame slot's TLAS from the ----
-        // GPU-written instance buffer (4102 instances: 6 gameplay + 4096 decorative).
+        // GPU-written instance buffer (6 + entityCount_ instances: 6 gameplay + K decorative).
         // The slot's previous frame already retired (fence waited in render()), so the
         // TLAS storage + scratch memory can be reused. No CPU instance upload happens.
         TlasSlot& tlasSlot = tlasSlots_[frameIndex];
@@ -5143,18 +5440,27 @@ private:
         tlasGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
         tlasGeometry.geometry.instances = tlasInstancesData;
 
-        // Step 10: choose TLAS build mode (BUILD for first frame, UPDATE for subsequent frames
-        // unless --tlas-rebuild is specified). UPDATE mode is faster when instance count and
-        // BLAS references don't change (only transforms change).
-        const bool firstFrame = (framesSubmitted_ == 1);
+        // Step 10/11: choose the TLAS build mode. Each frame-in-flight slot needs
+        // one BUILD on first use (an UPDATE requires a valid source acceleration
+        // structure). Afterwards UPDATE is used while the instance count and BLAS
+        // references are unchanged. --tlas-rebuild forces BUILD every frame; an
+        // instance-count change automatically switches this frame to BUILD and the
+        // next frame returns to UPDATE.
+        const bool instanceCountChanged =
+            (lastTlasInstanceCount_ != 0 &&
+             lastTlasInstanceCount_ != totalTlasInstanceCount_);
+        const uint32_t previousInstanceCount = lastTlasInstanceCount_;
+        lastTlasInstanceCount_ = totalTlasInstanceCount_;
+        const bool firstSlotUse = !tlasSlot.built;
+        // Only these conditions force BUILD; after a forced BUILD frame the next
+        // frame returns to UPDATE (unless --tlas-rebuild keeps forcing it).
+        const bool forceBuild = firstSlotUse || tlasRebuild_ || instanceCountChanged;
         const VkBuildAccelerationStructureModeKHR tlasMode =
-            (firstFrame || tlasRebuild_ || tlasMode_ == TlasUpdateMode::Build)
-                ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
-                : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            forceBuild ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+                       : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+        const bool buildMode = (tlasMode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR);
         const VkBuildAccelerationStructureFlagBitsKHR tlasFlags =
-            (tlasMode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
-                ? kTlasBuildFlags
-                : kTlasUpdateFlags;
+            buildMode ? kTlasBuildFlags : kTlasUpdateFlags;
 
         VkAccelerationStructureBuildGeometryInfoKHR tlasBuild{};
         tlasBuild.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
@@ -5171,7 +5477,7 @@ private:
         tlasBuild.scratchData.deviceAddress = tlasSlot.scratchAddress;
 
         VkAccelerationStructureBuildRangeInfoKHR tlasRange{};
-        tlasRange.primitiveCount = kTotalTlasInstanceCount;
+        tlasRange.primitiveCount = totalTlasInstanceCount_;
         const VkAccelerationStructureBuildRangeInfoKHR* tlasRanges[] = {&tlasRange};
         writeStageTimestamp(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                             kStageTlasBuild, false);
@@ -5179,18 +5485,32 @@ private:
         writeStageTimestamp(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                             kStageTlasBuild, true);
 
-        // Log TLAS mode only on first frame or when mode changes
-        static TlasUpdateMode lastLoggedMode = TlasUpdateMode::Build;
-        if (firstFrame || (tlasMode_ != lastLoggedMode) || tlasRebuild_) {
-            if (firstFrame) {
-                std::cout << "  TLAS mode: BUILD (first frame)\n";
-            } else if (tlasRebuild_ || tlasMode_ == TlasUpdateMode::Build) {
-                std::cout << "  TLAS mode: BUILD (forced by --tlas-rebuild)\n";
-            } else {
-                std::cout << "  TLAS mode: UPDATE\n";
+        // Log TLAS mode on first use, mode transition, instance-count change or
+        // once when --tlas-rebuild selects BUILD every frame.
+        const TlasUpdateMode chosenMode =
+            buildMode ? TlasUpdateMode::Build : TlasUpdateMode::Update;
+        const bool forcedByFlag = tlasRebuild_ && buildMode && !tlasRebuildLogged_;
+        if (!tlasModeLogged_ || chosenMode != lastLoggedTlasMode_ ||
+            firstSlotUse || instanceCountChanged || forcedByFlag) {
+            std::cout << "  TLAS mode: " << (buildMode ? "BUILD" : "UPDATE");
+            if (instanceCountChanged) {
+                std::cout << " (instance count " << previousInstanceCount << " -> "
+                          << totalTlasInstanceCount_ << ")";
+            } else if (firstSlotUse) {
+                std::cout << " (slot " << frameIndex << " first use)";
             }
-            lastLoggedMode = tlasMode_;
+            if (tlasRebuild_ && buildMode) {
+                if (!tlasRebuildLogged_) {
+                    std::cout << " (forced by --tlas-rebuild)";
+                    tlasRebuildLogged_ = true;
+                }
+            }
+            std::cout << "\n";
+            lastLoggedTlasMode_ = chosenMode;
+            tlasModeLogged_ = true;
         }
+        tlasSlot.built = true;
+        tlasMode_ = chosenMode;
 
         // Make the freshly built TLAS visible to the fragment shader ray queries.
         VkMemoryBarrier tlasBarrier{};
@@ -5206,6 +5526,11 @@ private:
         // recording started, so they record in parallel with the compute + TLAS
         // section above. Wait for both before executing them in the render pass.
         waitForRecordingWorkers();
+
+        // Step 11: GPU timestamps around the render pass (fragment/RT + mesh/RT
+        // stages, 7th/6th query pairs of this slot).
+        writeStageTimestamp(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kStageFragment, false);
+        writeStageTimestamp(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, kStageMesh, false);
 
         VkRenderPassBeginInfo renderPassInfo{};
         renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -5235,6 +5560,9 @@ private:
                              secondaries.data());
         vkCmdEndRenderPass(commandBuffer);
 
+        writeStageTimestamp(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, kStageFragment, true);
+        writeStageTimestamp(VK_PIPELINE_STAGE_MESH_SHADER_BIT_EXT, kStageMesh, true);
+
         // Diagnostic: copy the args buffer after the entity draw to verify whether
         // the indirect args are still intact (catches cross-frame clobbering).
         VkMemoryBarrier postDrawBarrier{};
@@ -5259,21 +5587,34 @@ private:
     // Timeline semaphore is signaled each frame (for monitoring) but NOT waited on;
     // the standard fence-based double-buffering handles frame pacing correctly.
     void render() {
-        // The frame that previously used this slot has finished on the GPU: read and
-        // log the compute dispatch time it recorded (slot is now free for reuse).
-        collectStageTimings(currentFrame_);
+        // Step 11 validation fix: wait for the fence of this frame-in-flight slot
+        // BEFORE acquiring the next image and before touching any per-slot resource.
+        // The previous submission using imageAvailableSemaphores_[currentFrame_] has
+        // then completed (its wait was consumed), so vkAcquireNextImageKHR does not
+        // reuse a semaphore with pending operations, and the UBO/gameplay/timestamp
+        // slot is safe to overwrite.
+        auto phaseStart = std::chrono::steady_clock::now();
+        check(vkWaitForFences(device_, 1, &inFlightFences_[currentFrame_], VK_TRUE,
+                              UINT64_MAX),
+              "vkWaitForFences");
+        cpuLastMs_[kCpuPhaseFenceWait] += elapsedMs(phaseStart);
 
-        // The previous frame using this UBO slot has finished, so it is safe to overwrite it.
-        // The camera (view * projection) is updated once per frame for all sprites.
+        // The previous frame using this slot has finished on the GPU: read and log
+        // its GPU timestamps, overwrite the camera UBO, upload the 6 gameplay entities.
+        phaseStart = std::chrono::steady_clock::now();
+        collectStageTimings(currentFrame_);
         updateCameraUBO(currentFrame_);
         // Step 9: upload the 6 CPU gameplay entities into this slot's gameplay SSBO;
-        // write_tlas_instances.comp merges them with the 4096 GPU entities on the GPU.
+        // write_tlas_instances.comp merges them with the entityCount_ GPU entities.
         uploadGameplayEntities(currentFrame_);
+        cpuLastMs_[kCpuPhaseSetup] += elapsedMs(phaseStart);
 
         uint32_t imageIndex = 0;
+        phaseStart = std::chrono::steady_clock::now();
         VkResult result = vkAcquireNextImageKHR(
             device_, swapchain_, UINT64_MAX, imageAvailableSemaphores_[currentFrame_],
             VK_NULL_HANDLE, &imageIndex);
+        cpuLastMs_[kCpuPhaseAcquire] += elapsedMs(phaseStart);
         if (result == VK_ERROR_OUT_OF_DATE_KHR) {
             recreateSwapchain();
             return;
@@ -5282,9 +5623,6 @@ private:
             check(result, "vkAcquireNextImageKHR");
         }
 
-        // Wait for this frame's fence (protects command buffer + per-slot resources)
-        check(vkWaitForFences(device_, 1, &inFlightFences_[currentFrame_], VK_TRUE, UINT64_MAX),
-              "vkWaitForFences");
         check(vkResetFences(device_, 1, &inFlightFences_[currentFrame_]),
               "vkResetFences");
         check(vkResetCommandBuffer(commandBuffers_[currentFrame_], 0),
@@ -5296,8 +5634,10 @@ private:
         // command buffers while the main thread records compute + TLAS in the
         // primary buffer. recordCommandBuffer() waits for them before executing
         // the secondaries inside the render pass.
+        phaseStart = std::chrono::steady_clock::now();
         dispatchRecordingWorkers(imageIndex, currentFrame_);
         recordCommandBuffer(commandBuffers_[currentFrame_], imageIndex, currentFrame_);
+        cpuLastMs_[kCpuPhaseRecord] += elapsedMs(phaseStart);
 
         const VkSemaphore waitSemaphores[] = {
             imageAvailableSemaphores_[currentFrame_],
@@ -5305,18 +5645,22 @@ private:
         const VkPipelineStageFlags waitStages[] = {
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         };
+        // Step 10/11: binary renderFinished semaphore for present plus signal-only
+        // timeline semaphore (value = framesSubmitted_). The timeline semaphore is
+        // signaled every frame for progress monitoring but never waited on; the
+        // per-slot fences still provide frame pacing.
         const VkSemaphore signalSemaphores[] = {
             renderFinishedSemaphores_[imageIndex],
+            timelineSemaphore_,
         };
-
-        // Step 10: timeline semaphore signal info (signaled but not waited on;
-        // standard double-buffered fences handle frame pacing).
+        const uint64_t waitValues[] = {0};
+        const uint64_t signalValues[] = {0, framesSubmitted_};
         VkTimelineSemaphoreSubmitInfo timelineSubmitInfo{};
         timelineSubmitInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-        timelineSubmitInfo.waitSemaphoreValueCount = 0;
-        timelineSubmitInfo.pWaitSemaphoreValues = nullptr;
-        timelineSubmitInfo.signalSemaphoreValueCount = 1;
-        timelineSubmitInfo.pSignalSemaphoreValues = &framesSubmitted_;
+        timelineSubmitInfo.waitSemaphoreValueCount = 1;
+        timelineSubmitInfo.pWaitSemaphoreValues = waitValues;
+        timelineSubmitInfo.signalSemaphoreValueCount = 2;
+        timelineSubmitInfo.pSignalSemaphoreValues = signalValues;
 
         VkSubmitInfo submitInfo{};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -5326,22 +5670,25 @@ private:
         submitInfo.pWaitDstStageMask = waitStages;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &commandBuffers_[currentFrame_];
-        submitInfo.signalSemaphoreCount = 1;
+        submitInfo.signalSemaphoreCount = 2;
         submitInfo.pSignalSemaphores = signalSemaphores;
 
+        phaseStart = std::chrono::steady_clock::now();
         check(vkQueueSubmit(graphicsQueue_, 1, &submitInfo,
                             inFlightFences_[currentFrame_]),
               "vkQueueSubmit");
+        cpuLastMs_[kCpuPhaseSubmit] += elapsedMs(phaseStart);
 
         const VkSwapchainKHR swapchains[] = {swapchain_};
         VkPresentInfoKHR presentInfo{};
         presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
         presentInfo.waitSemaphoreCount = 1;
-        presentInfo.pWaitSemaphores = signalSemaphores;
+        presentInfo.pWaitSemaphores = signalSemaphores;  // first signal = renderFinished
         presentInfo.swapchainCount = 1;
         presentInfo.pSwapchains = swapchains;
         presentInfo.pImageIndices = &imageIndex;
 
+        phaseStart = std::chrono::steady_clock::now();
         result = vkQueuePresentKHR(presentQueue_, &presentInfo);
 
         const bool recreate = result == VK_ERROR_OUT_OF_DATE_KHR ||
@@ -5354,6 +5701,7 @@ private:
         } else if (result != VK_SUCCESS) {
             check(result, "vkQueuePresentKHR");
         }
+        cpuLastMs_[kCpuPhasePresent] += elapsedMs(phaseStart);
 
         currentFrame_ = (currentFrame_ + 1) % kMaxFramesInFlight;
     }
@@ -5406,16 +5754,16 @@ private:
                      "[1] enemy_idle.png=Idle/Patrol, [2] enemy_chase.png=Chase/Attack, "
                      "[3] obstacle.png=object\n";
         if (useMeshParticles_) {
-            std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
+            std::cout << "  particles: " << particleCount_ << " particles in one SSBO "
                          "(set 0 binding 2); compute (particle.comp) updates them every frame; "
                          "VK_EXT_mesh_shader ACTIVE: particle.task emits "
-                      << kParticleMeshWorkgroups << " mesh workgroups, particle.mesh expands "
+                      << particleMeshWorkgroups_ << " mesh workgroups, particle.mesh expands "
                       << kParticleMeshInvocations
                       << " particles/workgroup into quads (4 vertices + 2 triangles each), "
                          "particle.frag additive blend; vkCmdDrawMeshTasksEXT(1,1,1) replaces "
                          "the instanced particle.vert draw.\n";
         } else {
-            std::cout << "  particles: " << kParticleCount << " particles in one SSBO "
+            std::cout << "  particles: " << particleCount_ << " particles in one SSBO "
                          "(set 0 binding 2); compute (particle.comp) updates them every frame; "
                          "LEGACY fallback: particle.vert instanced quad draw "
                          "(VK_EXT_mesh_shader task/mesh pipeline inactive"
@@ -5427,7 +5775,7 @@ private:
                      "(worker 0: RT background + entities[0..2], worker 1: entities[3..5] + "
                      "particle draw); primary buffer records compute + TLAS, executes both "
                      "secondaries in the render pass, one vkQueueSubmit on the graphics queue.\n";
-        std::cout << "  GPU-driven entities: " << kDecorativeEntityCount
+        std::cout << "  GPU-driven entities: " << entityCount_
                   << " decorative entities in one SSBO (set 0 binding 4: pos/vel/rot/rotSpeed/"
                      "scale/textureIndex/flags); entity_update.comp moves + bounces them, "
                      "entity_cull.comp writes the visible list + indirect args {ceil(visible/"
@@ -5436,18 +5784,26 @@ private:
                   << kDecorativeBatchSize
                   << " entities/workgroup = " << (kDecorativeBatchSize * 4) << " vertices + "
                   << (kDecorativeBatchSize * 2)
-                  << " triangles, bindless texture, hue tint by flags, 1 ray query/fragment).\n";
-        std::cout << "  GPU-written TLAS: " << kTotalTlasInstanceCount << " instances ("
+                  << " triangles, bindless texture, hue tint by flags, RT soft-shadow rays).\n";
+        std::cout << "  GPU-written TLAS: " << totalTlasInstanceCount_ << " instances ("
                   << kRtEntityInstanceCount << " gameplay uploaded to the gameplay SSBO + "
-                  << kDecorativeEntityCount
+                  << entityCount_
                   << " decorative) written every frame by write_tlas_instances.comp into the "
                      "device-local TLAS instance buffer; per-stage GPU timers (particle_compute, "
-                     "entity_update, entity_cull, write_tlas_instances, tlas_build) logged every "
+                     "entity_update, entity_cull, write_tlas_instances, tlas_build, fragment_rt, "
+                     "mesh_rt) and CPU frame breakdown logged every "
                   << kStageLogInterval << " frames.\n";
         std::cout << "  ray tracing: VK_KHR_ray_query inline in sprite.frag + entity.frag + "
-                     "background.frag (1 ray/pixel), BLAS = unit thin box, TLAS = "
-                  << kTotalTlasInstanceCount
-                  << " instances rebuilt every frame, orbiting light (CameraUBO::light).\n";
+                     "background.frag: "
+                  << rtSamples_ << " shadow ray(s)/pixel"
+                  << (rtSamples_ > 1 ? " jittered over the light disk (fixed per-pixel hash)"
+                                     : " (center sample, 1 ray/pixel baseline)")
+                  << ", floor reflections " << (reflections_ ? "ENABLED (--reflections)" : "off")
+                  << ", BLAS = unit box (z from -" << (0.5f * kRtBoxThickness)
+                  << " to +scale*" << kRtBoxReflectionScale << "), TLAS = "
+                  << totalTlasInstanceCount_
+                  << " instances (BUILD/UPDATE), orbiting light (CameraUBO::light) + RT params "
+                     "(CameraUBO::rtParams).\n";
         if (mlpEnabled_) {
             std::cout << "  enemy policy: MLP compute shader (mlp.comp): " << kMlpInputCount
                       << " -> " << kMlpHidden1 << " -> " << kMlpHidden2 << " -> "
@@ -5468,11 +5824,13 @@ private:
         }
 
         loopStartTime_ = glfwGetTime();
+        cpuWindowStartTime_ = loopStartTime_;
         double previousTime = loopStartTime_;
         const double loopStart = loopStartTime_;
         uint64_t renderedFrames = 0;
 
         while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
+            const auto frameStart = std::chrono::steady_clock::now();
             glfwPollEvents();
 
             const double now = glfwGetTime();
@@ -5490,7 +5848,15 @@ private:
             pollMlpResult();
             updateGame(dt);
             submitMlpDecisionIfDue(dt);
+
+            // Step 11 CPU profiling: setup covers poll/game/MLP + the slot prep
+            // inside render(); render() fills fence_wait/acquire/record/submit/present.
+            cpuLastMs_.fill(0.0);
+            cpuLastWorkerAvgMs_ = 0.0;
+            cpuLastMs_[kCpuPhaseSetup] = elapsedMs(frameStart);
+
             render();
+            recordCpuProfileFrame(elapsedMs(frameStart));
             ++renderedFrames;
 
             if (maxFrames_ > 0 &&
@@ -5516,7 +5882,7 @@ private:
         }
         const double elapsed = glfwGetTime() - loopStart;
         if (renderedFrames > 0 && elapsed > 0.0) {
-            std::cout << "Particle summary: " << kParticleCount << " particles, "
+            std::cout << "Particle summary: " << particleCount_ << " particles, "
                       << framesSubmitted_ << " frames, " << dispatchSamples_
                       << " GPU timer samples";
             if (dispatchSamples_ > 0) {
@@ -5535,8 +5901,8 @@ private:
         // Step 9: per-stage GPU timing averages (particle compute, entity update, entity
         // cull, write_tlas_instances, TLAS build) + GPU-driven entity / TLAS summary.
         if (stageStats_[kStageParticleCompute].samples > 0) {
-            std::cout << "Step 9 summary: " << kDecorativeEntityCount
-                      << " GPU-driven decorative entities, TLAS " << kTotalTlasInstanceCount
+            std::cout << "Step 9 summary: " << entityCount_
+                      << " GPU-driven decorative entities, TLAS " << totalTlasInstanceCount_
                       << " instances (GPU-written), " << stageStats_[kStageParticleCompute].samples
                       << " frames sampled; stage avg (min/max) ms:";
             for (uint32_t stage = 0; stage < kStageCount; ++stage) {
@@ -5552,16 +5918,19 @@ private:
             std::cout << std::defaultfloat << std::setprecision(6) << ".\n";
         }
 
+        // Step 11: CPU/GPU headroom profile + bottleneck for this run (incl. --no-vsync).
+        logCpuProfileSummary(elapsed);
+
         // Step 8: report the active particle renderer and the multi-thread recorder.
         if (useMeshParticles_) {
             std::cout << "Mesh shader summary: ACTIVE (VK_EXT_mesh_shader task + mesh): "
-                      << kParticleMeshWorkgroups << " mesh workgroups x "
+                      << particleMeshWorkgroups_ << " mesh workgroups x "
                       << kParticleMeshInvocations << " invocations, "
-                      << (kParticleCount * 4) << " mesh vertices + " << (kParticleCount * 2)
+                      << (particleCount_ * 4) << " mesh vertices + " << (particleCount_ * 2)
                       << " triangles per frame; no instanced particle.vert draw.\n";
         } else {
             std::cout << "Mesh shader summary: INACTIVE (legacy particle.vert instanced draw, "
-                      << kParticleCount << " quads/frame; "
+                      << particleCount_ << " quads/frame; "
                       << (meshShaderAvailable_ ? "--legacy-particles" : "mesh shader unsupported")
                       << ").\n";
         }
@@ -6091,6 +6460,28 @@ private:
     uint64_t nextStageLogFrame_ = kStageLogInterval;
     double loopStartTime_ = 0.0;
 
+    // Step 11: CPU frame profiling accumulators (per-frame phases, 60-frame window
+    // and overall averages) + runtime configuration (RT / entity / particle scale).
+    std::array<double, kCpuPhaseCount> cpuLastMs_{};
+    std::array<double, kCpuPhaseCount> cpuWindowSumMs_{};
+    std::array<double, kCpuPhaseCount> cpuOverallSumMs_{};
+    double cpuLastWorkerAvgMs_ = 0.0;
+    double cpuWorkerWindowSumMs_ = 0.0;
+    double cpuWorkerOverallSumMs_ = 0.0;
+    uint64_t cpuWindowFrames_ = 0;
+    uint64_t cpuOverallFrames_ = 0;
+    double cpuWindowStartTime_ = 0.0;
+
+    uint32_t rtSamples_ = kDefaultRtSamples;
+    bool reflections_ = false;
+    uint32_t entityCount_ = kDefaultEntityCount;
+    uint32_t particleCount_ = kDefaultParticleCount;
+    uint32_t particleWorkgroups_ = 0;
+    uint32_t particleMeshWorkgroups_ = 0;
+    uint32_t entityUpdateWorkgroups_ = 0;
+    uint32_t totalTlasInstanceCount_ = 0;
+    uint32_t tlasWriteWorkgroups_ = 0;
+
     // Step 9 (GPU-driven entities + GPU-written TLAS instances): graphics task+mesh
     // pipeline (tied to renderPass_) + 3 compute pipelines (shared layout) + buffers.
     VkPipelineLayout entityPipelineLayout_ = VK_NULL_HANDLE;
@@ -6099,9 +6490,9 @@ private:
     VkPipeline entityUpdatePipeline_ = VK_NULL_HANDLE;
     VkPipeline entityCullPipeline_ = VK_NULL_HANDLE;
     VkPipeline writeTlasPipeline_ = VK_NULL_HANDLE;
-    VkBuffer entityBuffer_ = VK_NULL_HANDLE;  // binding 4: 4096 x EntityGPU
+    VkBuffer entityBuffer_ = VK_NULL_HANDLE;  // binding 4: entityCount_ x EntityGPU
     VkDeviceMemory entityBufferMemory_ = VK_NULL_HANDLE;
-    VkBuffer visibleEntityBuffer_ = VK_NULL_HANDLE;  // binding 5: 4096 x uint index
+    VkBuffer visibleEntityBuffer_ = VK_NULL_HANDLE;  // binding 5: entityCount_ x uint index
     VkDeviceMemory visibleEntityBufferMemory_ = VK_NULL_HANDLE;
     VkBuffer entityArgsBuffer_ = VK_NULL_HANDLE;  // binding 6: indirect args + visibleCount
     VkDeviceMemory entityArgsBufferMemory_ = VK_NULL_HANDLE;
@@ -6160,9 +6551,10 @@ private:
     double mlpGpuMsMax_ = 0.0;
     uint64_t mlpGpuSamples_ = 0;
 
-    // Ray tracing (step 6 + 9): VK_KHR_ray_query. BLAS = unit thin box (12 triangles),
-    // one TLAS slot per frame in flight (4102 GPU-written instances, rebuilt every
-    // frame); the instance buffer is device-local and never mapped by the CPU.
+    // Ray tracing (step 6 + 9 + 11): VK_KHR_ray_query. BLAS = unit box (12 triangles,
+    // sprite footprint extruded above/below the floor), one TLAS slot per frame in
+    // flight (6 + entityCount_ GPU-written instances, BUILD once per slot/count change
+    // then UPDATE); the instance buffer is device-local and never mapped by the CPU.
     struct TlasSlot {
         VkBuffer instancesBuffer = VK_NULL_HANDLE;
         VkDeviceMemory instancesMemory = VK_NULL_HANDLE;
@@ -6173,6 +6565,7 @@ private:
         VkBuffer scratchBuffer = VK_NULL_HANDLE;
         VkDeviceMemory scratchMemory = VK_NULL_HANDLE;
         VkDeviceAddress scratchAddress = 0;
+        bool built = false;  // false until this slot's TLAS has been built once
     };
     RayTracingFunctions rt_;
     uint32_t rtScratchAlignment_ = 256;
@@ -6206,6 +6599,7 @@ private:
         uint32_t generation = 0;
         bool stop = false;
         bool done = false;
+        double lastRecordMs = 0.0;
         std::exception_ptr error;
         std::mutex mutex;
         std::condition_variable cv;
@@ -6268,7 +6662,11 @@ private:
     bool forceLegacyParticles_ = false;  // true with --legacy-particles: skip mesh pipeline
     bool noVsync_ = false;        // --no-vsync: use MAILBOX/IMMEDIATE present mode
     bool tlasRebuild_ = false;    // --tlas-rebuild: force full rebuild every frame
-    TlasUpdateMode tlasMode_ = kDefaultTlasMode;  // current TLAS update mode
+    TlasUpdateMode tlasMode_ = kDefaultTlasMode;  // TLAS update mode chosen this frame
+    uint32_t lastTlasInstanceCount_ = 0;          // previous frame's TLAS instance count
+    TlasUpdateMode lastLoggedTlasMode_ = TlasUpdateMode::Update;
+    bool tlasModeLogged_ = false;
+    bool tlasRebuildLogged_ = false;
 
     // Step 10: timeline semaphore for frame synchronization
     VkSemaphore timelineSemaphore_ = VK_NULL_HANDLE;
@@ -6292,6 +6690,24 @@ int main(int argc, char** argv) {
     bool forceLegacyParticles = false;
     bool noVsync = false;
     bool tlasRebuild = false;
+    bool reflections = false;
+    uint32_t rtSamples = kDefaultRtSamples;
+    uint32_t entityCount = kDefaultEntityCount;
+    uint32_t particleCount = kDefaultParticleCount;
+
+    auto parseUnsigned = [](const char* text, uint32_t& out) -> bool {
+        if (text == nullptr || *text == '\0' || *text == '-') {
+            return false;
+        }
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long value = std::strtoul(text, &end, 10);
+        if (errno != 0 || end == text || *end != '\0' || value > 0xFFFFFFFFul) {
+            return false;
+        }
+        out = static_cast<uint32_t>(value);
+        return true;
+    };
 
     for (int i = 1; i < argc; ++i) {
         const std::string argument = argv[i];
@@ -6305,17 +6721,56 @@ int main(int argc, char** argv) {
             noVsync = true;
         } else if (argument == "--tlas-rebuild") {
             tlasRebuild = true;
+        } else if (argument == "--reflections") {
+            reflections = true;
+        } else if (argument == "--rt-samples" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) ||
+                (value != 1 && value != 2 && value != 4 && value != 8)) {
+                std::cerr << "--rt-samples expects 1, 2, 4 or 8\n";
+                return EXIT_FAILURE;
+            }
+            rtSamples = value;
+        } else if (argument == "--entity-count" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value == 0 ||
+                (value % kDecorativeBatchSize) != 0 ||
+                value > kMaxSupportedEntityCount) {
+                std::cerr << "--entity-count expects a positive multiple of "
+                          << kDecorativeBatchSize << " up to " << kMaxSupportedEntityCount
+                          << "\n";
+                return EXIT_FAILURE;
+            }
+            entityCount = value;
+        } else if (argument == "--particle-count" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value == 0 ||
+                (value % kParticleMeshInvocations) != 0 ||
+                value > kMaxSupportedParticleCount) {
+                std::cerr << "--particle-count expects a positive multiple of "
+                          << kParticleMeshInvocations << " up to "
+                          << kMaxSupportedParticleCount << "\n";
+                return EXIT_FAILURE;
+            }
+            particleCount = value;
         } else if (argument == "--help" || argument == "-h") {
-            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles] [--no-vsync] [--tlas-rebuild]\n"
+            std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles] "
+                         "[--no-vsync] [--tlas-rebuild]\n"
+                         "       [--rt-samples N] [--reflections] [--entity-count K] "
+                         "[--particle-count P]\n"
                          "  --frames N           render N frames, then exit (0 = run until window closes)\n"
                          "  --fsm                disable the GPU MLP policy and use the pure C++ FSM only\n"
                          "  --legacy-particles   use the old particle.vert instanced quad draw instead of\n"
                          "                       the VK_EXT_mesh_shader task+mesh particle pipeline\n"
                          "  --no-vsync           disable vsync (use MAILBOX or IMMEDIATE present mode)\n"
-                         "  --tlas-rebuild       force TLAS full rebuild every frame (instead of UPDATE mode)\n";
+                         "  --tlas-rebuild       force TLAS full rebuild every frame (instead of UPDATE mode)\n"
+                         "  --rt-samples N       shadow rays per RT pixel: 1 (A/B baseline), 2, 4 (default), 8\n"
+                         "  --reflections        enable floor RT reflections in background.frag\n"
+                         "  --entity-count K     decorative GPU entities (multiple of 64, default 4096)\n"
+                         "  --particle-count P   particles (multiple of 64, default 16384)\n";
             return EXIT_SUCCESS;
         } else {
-            std::cerr << "Unknown argument: " << argument << "\n";
+            std::cerr << "Unknown or incomplete argument: " << argument << "\n";
             return EXIT_FAILURE;
         }
     }
@@ -6323,10 +6778,13 @@ int main(int argc, char** argv) {
     std::cout << "Vulkan sprite starting ("
               << (kEnableValidationLayers ? "debug build, validation requested"
                                           : "release build")
-              << ", " << kWidth << "x" << kHeight << ")\n";
+              << ", " << kWidth << "x" << kHeight << ", rt-samples=" << rtSamples
+              << ", reflections=" << (reflections ? "on" : "off")
+              << ", entities=" << entityCount << ", particles=" << particleCount << ")\n";
 
     try {
-        VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild);
+        VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild,
+                      rtSamples, reflections, entityCount, particleCount);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";

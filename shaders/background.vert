@@ -7,10 +7,12 @@
 // under the pixel (the origin of its ray query).
 
 layout(location = 0) out vec2 fragWorldPos;
+layout(location = 1) out vec3 fragViewDir;  // normalized camera view ray (eye -> floor)
 
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
     vec4 light;
+    vec4 rtParams;  // x = rt samples, y = reflections, z = light disk radius, w = time
 } camera;
 
 void main() {
@@ -28,4 +30,5 @@ void main() {
     const vec3 ray = farPoint - nearPoint;
     const float t = -nearPoint.z / ray.z;
     fragWorldPos = (nearPoint + t * ray).xy;
+    fragViewDir = normalize(ray);
 }

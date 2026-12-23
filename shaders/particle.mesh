@@ -1,12 +1,13 @@
 #version 450
 
 // Step 8 (VK_EXT_mesh_shader): mesh shader for the particles.
-// Replaces the instanced particle.vert quad draw. The task shader launches
-// kParticleMeshWorkgroups (= 256) mesh workgroups of 64 invocations; each
-// invocation reads one particle from the SSBO (set 0, binding 2, updated by
-// particle.comp earlier in the frame) and emits a quad = 4 vertices + 2
-// triangles. 64 invocations * 4 vertices = 256 vertices, 64 * 2 = 128 triangles,
-// well within the RX 7600 mesh output limits (256 vertices / 256 primitives).
+// Replaces the instanced particle.vert quad draw. The task shader launches one
+// mesh workgroup per 64 particles (runtime count, --particle-count, default 16384
+// -> 256 workgroups); each invocation reads one particle from the SSBO (set 0,
+// binding 2, updated by particle.comp earlier in the frame) and emits a quad =
+// 4 vertices + 2 triangles. 64 invocations * 4 vertices = 256 vertices, 64 * 2 =
+// 128 triangles, well within the RX 7600 mesh output limits (256 vertices / 256
+// primitives).
 // max_vertices / max_primitives are the TOTAL output budget of the whole mesh
 // workgroup (not per invocation), so 256 vertices and 128 triangles are declared.
 // The fragment shader particle.frag is unchanged (same color + additive blend).
@@ -26,7 +27,8 @@ struct Particle {
 
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
-    vec4 light;  // orbiting RT light (unused here, keeps the 80-byte block layout)
+    vec4 light;  // orbiting RT light (unused here)
+    vec4 rtParams;  // RT parameters (unused here, keeps the 96-byte block layout)
 } camera;
 
 layout(std430, set = 0, binding = 2) readonly buffer ParticleBuffer {

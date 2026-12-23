@@ -1,6 +1,6 @@
 #version 450
 
-// Step 9 (GPU-driven entities): mesh shader for the 4096 decorative entities.
+// Step 9 (GPU-driven entities): mesh shader for the GPU-driven decorative entities.
 // One mesh workgroup = 64 invocations; invocation i reads the i-th entity of
 // its visible-list slice (baseIndex + i), fetches the EntityGPU from the SSBO
 // (set 0 binding 4) and emits one rotated, tinted quad = 4 vertices + 2
@@ -27,6 +27,7 @@ struct EntityGPU {
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 viewProj;
     vec4 light;  // xy = orbiting light, z = intensity, w = time
+    vec4 rtParams;  // x = rt samples, y = reflections, z = light disk radius, w = time
 } camera;
 
 layout(std430, set = 0, binding = 4) readonly buffer EntityBuffer {

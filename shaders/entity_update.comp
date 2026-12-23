@@ -1,6 +1,7 @@
 #version 450
 
-// Step 9 (GPU-driven entities): simulation for the 4096 decorative entities.
+// Step 9 (GPU-driven entities): simulation for the runtime-sized decorative
+// entity set (--entity-count).
 // One invocation updates one EntityGPU in the SSBO (set 0, binding 4):
 //   pos += vel * dt, rot += rotSpeed * dt, bounce off the screen bounds using
 //   the same half-diagonal safety radius as keepInsideView() for rotating sprites.

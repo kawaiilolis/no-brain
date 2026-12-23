@@ -14,12 +14,14 @@
 //   [56]      uint64 accelerationStructureReference (lo, hi)
 //
 // Entities [0..gameplayCount) come from the small CPU-uploaded gameplay SSBO
-// (binding 7, 6 entities: player + 4 enemies + object); entities
-// [gameplayCount..totalCount) come from the decorative entity SSBO (binding 4,
-// 4096 entities written by entity_update.comp). Total = 4102 instances.
+// (binding 7: 6 gameplay entities = player + 4 enemies + object); entities
+// [gameplayCount..totalCount) come from the decorative entity SSBO (binding 4:
+// entityCount decorative entities written by entity_update.comp). Total =
+// 6 + entityCount instances, all sized at runtime.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-const float kRtBoxThickness = 0.12;  // must match kRtBoxThickness in main.cpp
+const float kRtBoxThickness = 0.12;      // slab bottom below z = 0 (matches main.cpp)
+const float kRtBoxReflectionScale = 1.0; // extrusion above the floor = e.scale * this
 const uint kInstanceFlags = 4u;      // VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR
 const uint kInstanceMask = 0xFFu;
 
@@ -45,7 +47,7 @@ layout(std430, set = 0, binding = 7) readonly buffer GameplayEntityBuffer {
 struct AsInstance {
     vec4 row0;             // transform row 0 (m00, m01, m02, tx)
     vec4 row1;             // transform row 1 (m10, m11, m12, ty)
-    vec4 row2;             // transform row 2 (0, 0, kRtBoxThickness, 0)
+    vec4 row2;             // transform row 2 (0, 0, zScale, zCenter)
     uint customIndexMask;  // customIndex | (mask << 24)
     uint sbtOffsetFlags;   // sbtOffset (0) | (flags << 24)
     uint referenceLo;      // BLAS device address, low 32 bits
@@ -77,8 +79,12 @@ void main() {
     }
 
     // Model matrix = T(pos) * Rz(rot) * S(scale), column-major -> row-major 3x4.
-    // Same transform as entityModelMatrix() in main.cpp, with the Z row replaced
-    // by the constant slab thickness (thin box around z = 0).
+    // Same XY transform as entityModelMatrix() in main.cpp. The Z row maps the
+    // unit cube's z in [-0.5, 0.5] to world z in [-kRtBoxThickness/2, +zTop]:
+    //   * z = 0 (all shadow rays) stays strictly inside the box -> footprint blocker
+    //   * z > 0 (floor reflection rays) hits the extruded side walls / top face;
+    //     zTop = e.scale * kRtBoxReflectionScale keeps the reflection height
+    //     proportional to the sprite (tiny decorative sprites stay tiny)
     const float c = cos(e.rot);
     const float s = sin(e.rot);
     const float sc = e.scale;
@@ -86,7 +92,11 @@ void main() {
     AsInstance inst;
     inst.row0 = vec4(c * sc, -s * sc, 0.0, e.pos.x);
     inst.row1 = vec4(s * sc, c * sc, 0.0, e.pos.y);
-    inst.row2 = vec4(0.0, 0.0, kRtBoxThickness, 0.0);
+    const float zBottom = -0.5 * kRtBoxThickness;
+    const float zTop = max(e.scale * kRtBoxReflectionScale, 0.5 * kRtBoxThickness);
+    const float zExtent = zTop - zBottom;
+    const float zCenter = 0.5 * (zTop + zBottom);
+    inst.row2 = vec4(0.0, 0.0, zExtent, zCenter);
     inst.customIndexMask = (index & 0x00FFFFFFu) | (kInstanceMask << 24);
     inst.sbtOffsetFlags = (kInstanceFlags << 24);
     inst.referenceLo = pc.blasAddressLo;

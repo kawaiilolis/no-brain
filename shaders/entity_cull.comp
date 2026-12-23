@@ -1,7 +1,7 @@
 #version 450
 
-// Step 9 (GPU-driven entities): frustum/screen-bounds culling for the 4096
-// decorative entities. A single workgroup of 256 invocations loops over the
+// Step 9 (GPU-driven entities): frustum/screen-bounds culling for the runtime-sized
+// decorative entity set (--entity-count). A single workgroup of 256 invocations loops over the
 // whole entity SSBO, tests each bounding circle against the visible half extents
 // (from the camera), appends visible indices into the visible-list buffer with
 // a shared-memory atomic counter, then writes the indirect draw arguments:
