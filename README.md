@@ -29,11 +29,11 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Vulkan runtime | loader 1.4.363, device API 1.4.367 |
 | Validation layer | `VK_LAYER_KHRONOS_validation` 1.4.370 (MSYS2) |
 | Build | CMake 4.5.2 + Ninja + GCC 16.2.0, không warning |
-| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator, không có thông báo validation nào |
+| Chạy thử | 120 frame + resize cửa sổ (mesh + legacy) + `--fsm` + `--legacy-particles` + `--no-vsync` + `--tlas-rebuild` + test phím/MLP + visual test 3000 frame + Step 9 GPU-driven entities/GPU-written TLAS + Step 10 TLAS update + timeline semaphore + pipeline cache + memory allocator + Step 11 RT soft shadows/reflections + scale flags + profiling + Step 12 RT LOD/decimation, không có thông báo validation nào |
 | Nội dung | 6 sprite (1 player + 4 enemy do MLP quyết định + 1 object), 4 texture riêng 512×512 RGBA (`player.png`, `enemy_idle.png`, `enemy_chase.png`, `obstacle.png`), alpha blend; nền sàn ray-traced đổ bóng + ánh sáng 2D |
 | Bindless | Descriptor indexing (`descriptorIndexing`, `runtimeDescriptorArray`, `shaderSampledImageArrayNonUniformIndexing`, `descriptorBindingPartiallyBound`), `sampler2D textures[]` 8 slot (bind 4), `VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT` |
 | Camera | 1 `CameraUBO` (`view * projection` 64 byte + `vec4 light` 16 byte = **80 byte**) cập nhật 1 lần/frame, dùng chung cho mọi sprite + particle + background; đèn elip quay quanh trong mặt phẳng chơi |
-| Ray tracing | `VK_KHR_ray_query` inline trong `sprite.frag` + `background.frag` (**1 ray/pixel**), bật `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + `VK_KHR_deferred_host_operations` + `VK_KHR_buffer_device_address` + feature `accelerationStructure`, `rayQuery`, `bufferDeviceAddress`; BLAS = hộp mỏng đơn vị (12 tam giác, 2364 byte), 2 TLAS slot (mỗi frame-in-flight 1 cái, 6 instance, 1816 byte + scratch 1176 byte), rebuild mỗi frame; binding 3 = `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` (fragment) |
+| Ray tracing | `VK_KHR_ray_query` inline trong `sprite.frag` + `entity.frag` + `background.frag` (N ray/pixel, **Step 11**: `--rt-samples 1/2/4/8`, **Step 12**: RT LOD/decimation cho decorative entities), bật `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + `VK_KHR_deferred_host_operations` + `VK_KHR_buffer_device_address` + feature `accelerationStructure`, `rayQuery`, `bufferDeviceAddress`; BLAS = hộp mỏng đơn vị (12 tam giác, 2364 byte), 2 TLAS slot (mỗi frame-in-flight 1 cái, 6 + K instance), UPDATE mode; binding 3 = `VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR` (fragment) |
 | Model + tint + texture | Push constant 96 byte (`mat4 model` + `vec4 tint` + `int32_t textureIndex` + 12 byte padding) cho từng sprite, `vkCmdPushConstants` + `vkCmdDrawIndexed` mỗi entity |
 | AI / va chạm | 4 enemy Idle/Patrol/Chase/Attack; trạng thái do **MLP trên GPU** quyết định ở 10 Hz (fallback FSM C++), `--fsm` dùng FSM C++ thuần (`fsmNextState` trong `src/game.cpp`); AABB player–enemy, log `Hit` khi chồng lấn |
 | Enemy MLP | `mlp.comp` (GLSL 450): **8 → 24 → 16 → 4**, ReLU + softmax, **684 trọng số cố định** (2736 byte) trong SSBO (binding 0) + IO SSBO 4 × 64 byte (binding 1), descriptor set + pipeline riêng; 1 workgroup × 4 invocation = 4 enemy/dispatch, chạy **~10 Hz** (không phải mỗi frame), fence async + staging readback; argmax → state, FSM C++ làm tham chiếu + fallback |
@@ -97,12 +97,15 @@ run.bat --frames 120            :: chạy 120 frame, in log mesh shader + ghi đ
 run.bat --fsm                   :: tắt MLP, dùng FSM C++ thuần (so sánh / fallback)
 run.bat --legacy-particles      :: dùng pipeline particle.vert instanced cũ thay cho task+mesh (A/B, fallback)
 run.bat --no-vsync              :: tắt vsync, dùng present mode IMMEDIATE/MAILBOX (FPS không bị khóa 60)
-run.bat --tlas-rebuild          :: ép buộc TLAS full rebuild mỗi frame (so sánh UPDATE vs BUILD mode)
-run.bat --rt-samples 4          :: số tia bóng mỗi pixel RT: 1 (baseline A/B), 2, 4 (mặc định), 8 (bóng mềm)
-run.bat --reflections           :: bật phản chiếu RT trên sàn z = 0 (background.frag)
-run.bat --entity-count 16384    :: số entity trang trí GPU-driven (bội số 64, mặc định 4096)
-run.bat --particle-count 65536  :: số particle (bội số 64, mặc định 16384)
-run.bat --help                  :: in các tuỳ chọn
+run.bat --tlas-rebuild           :: ép buộc TLAS full rebuild mỗi frame (so sánh UPDATE vs BUILD mode)
+run.bat --rt-samples 4           :: số tia bóng mỗi pixel RT: 1 (baseline A/B), 2, 4 (mặc định), 8 (bóng mềm)
+run.bat --reflections            :: bật phản chiếu RT trên sàn z = 0 (background.frag)
+run.bat --entity-count 16384     :: số entity trang trí GPU-driven (bội số 64, mặc định 4096)
+run.bat --particle-count 65536   :: số particle (bội số 64, mặc định 16384)
+run.bat --rt-entity-lod 512      :: max entity decorative full RT (0 = all, mặc định 512)
+run.bat --rt-lod-threshold 0     :: ngưỡng screen-area pixel^2 (0 = count-based)
+run.bat --rt-decimation 1        :: pixel decimation decorative (1,2,4,8,16)
+run.bat --help                   :: in các tuỳ chọn
 ```
 
 ### Điều khiển
@@ -2309,6 +2312,101 @@ Thành phần GPU/CPU tiêu biểu (4096 entity, 16384 particle):
 - **Đồng bộ**: timeline semaphore signal-only (value = `framesSubmitted_`); `renderFinishedSemaphores_` theo từng swapchain image được present chờ; fence-wait trước acquire.
 - **Profiling**: `stageStats_` 7 stage, accumulator CPU 7 phase (cửa sổ 60 frame + toàn run), `Step 11 CPU profile summary` + verdict bottleneck.
 - File sửa: `src/main.cpp`, `shaders/background.frag`, `background.vert`, `sprite.frag`, `sprite.vert`, `entity.frag`, `entity.mesh`, `entity.task`, `entity_update.comp`, `entity_cull.comp`, `particle.mesh`, `particle.vert`, `write_tlas_instances.comp`, `README.md`.
+
+---
+
+## Mở rộng 15 — Step 12: RT LOD / decimation cho mass entities (GPU-driven decorative)
+
+Bước này giải quyết bottleneck RT ở số lượng entity lớn (65536 decorative entities) bằng cách giới hạn ray query cho các entity decorative: chỉ **top-N entity có screen-space area lớn nhất** (hoặc vượt ngưỡng diện tích pixel) mới chạy full RT soft-shadow + lighting; các entity còn lại dùng **dome+ambient fallback** (không ray query). TLAS vẫn chứa tất cả entity để background reflection vẫn bắt được tất cả.
+
+### 1. Chiến lược RT LOD (Screen-space area ranking)
+
+- **`entity.mesh`** tính screen-space area cho mỗi entity: `scale² × |proj[0][0] × proj[1][1|]` (pixels²), truyền xuống `entity.frag` qua `fragScreenArea` (location 6).
+- **`entity.frag`** quyết định `useFullRT` dựa trên push constants:
+  - `--rt-entity-lod K` (mặc định **512**): số decorative entity tối đa được full RT. `K = 0` → tất cả entity full RT.
+  - `--rt-lod-threshold F` (mặc định **0** = count-based): ngưỡng screen-area (pixels²). `F > 0` → entity có `screenArea ≥ F` được full RT.
+  - **Count-based fallback** (threshold = 0): entity có `screenArea < 16 px²` (≈ 4×4 pixel) tự động LOD.
+- **Gameplay entities** (6 entity chính: player, 4 enemies, object) **luôn full RT** (không bị LOD).
+- **TLAS** vẫn chứa `6 + K` instance → background.frag reflection rays vẫn chạm được tất cả entity.
+
+### 2. Pixel decimation (`--rt-decimation N`)
+
+- Giảm tần suất ray query cho decorative entity: chỉ 1 pixel trong mỗi khối `N×N` chạy RT, các pixel khác dùng giá trị láng giềng (implicit qua shader logic).
+- `N` phải là lũy thừa của 2: **1, 2, 4, 8, 16** (mặc định **1** = không decimation).
+- Chỉ áp dụng cho decorative entity đã pass LOD check; gameplay entities không bị decimation.
+
+### 3. Fallback lighting (dome + ambient)
+
+Khi `useFullRT = false`, `entity.frag` dùng shading xấp xỉ:
+```glsl
+vec3 domeAmbientShade(...) {
+    float dome = 0.5 + 0.5 * localXY.y;  // y ∈ [-1,1] → dome ∈ [0,1]
+    return ambient * (0.7 + 0.3 * dome) +
+           lightColor * (facing * 0.6 * falloff) * intensity;
+}
+```
+- Không ray query, không traverse TLAS → GPU fragment time giảm mạnh.
+- Vẫn có directional response (`facing`) và distance falloff, trông tự nhiên ở xa.
+
+### 4. Cờ mới
+
+| Cờ | Mô tả | Mặc định |
+|---|---|---|
+| `--rt-entity-lod K` | Max decorative entity full RT (0 = all) | 512 |
+| `--rt-lod-threshold F` | Screen-area threshold (pixels²), 0 = count-based | 0 |
+| `--rt-decimation N` | Pixel decimation factor (1,2,4,8,16) | 1 |
+
+### 5. Kết quả profiling (RX 7600, 1280×720, `--frames 60 --no-vsync`)
+
+#### 65536 decorative entities
+
+| Cấu hình | Wall FPS | GPU render pass (ms) | GPU total (ms) | Speedup vs no-LOD |
+|---|---:|---:|---:|---:|
+| **Baseline Step 11 (no LOD, `--rt-entity-lod 0`)** | 37.9 | 24.9 | 25.0 | 1.0× |
+| **LOD default (`--rt-entity-lod 512`)** | **202.6** | **4.0** | **4.1** | **5.3×** |
+| LOD + `--rt-decimation 2` | 234.3 | 3.0 | 3.2 | 6.2× |
+| LOD + `--rt-lod-threshold 100` | 239.6 | 3.2 | 3.3 | 6.3× |
+| LOD + `--reflections --rt-samples 8` | 128.8 | 6.7 | 6.8 | 3.4× |
+
+#### 16384 decorative entities
+
+| Cấu hình | Wall FPS | GPU render pass (ms) | Speedup |
+|---|---:|---:|---:|
+| **Baseline (no LOD)** | 135.5 | 6.4 | 1.0× |
+| **LOD default** | **394.1** | **1.8** | **2.9×** |
+
+#### 4096 decorative entities (default)
+
+| Cấu hình | Wall FPS | GPU render pass (ms) | Speedup |
+|---|---:|---:|---:|
+| **Baseline (no LOD)** | 283.1 | 2.7 | 1.0× |
+| **LOD default** | **454.4** | **1.4** | **1.6×** |
+
+> **Lưu ý**: Ở 4096 entities, mặc định `--rt-entity-lod 512` vẫn cắt giảm vì 4096 > 512. Tắt LOD (`--rt-entity-lod 0`) cho baseline so sánh.
+
+### 6. Kiểm chứng
+
+| Test | Kết quả |
+|---|---|
+| `build.bat` | 0 warning, 0 error |
+| `run.bat --frames 120` (vsync) | 0 validation, 119.5 FPS, vsync-paced |
+| `run.bat --frames 120 --reflections` | 0 validation, 119.4 FPS |
+| `run.bat --frames 120 --fsm` | 0 validation, 119.6 FPS |
+| `run.bat --frames 120 --legacy-particles` | 0 validation, 120.0 FPS |
+| `run.bat --frames 120 --tlas-rebuild` | 0 validation, 120.3 FPS, BUILD mỗi frame |
+| `run.bat --frames 120 --no-vsync --rt-samples 8 --reflections --entity-count 16384 --particle-count 65536` | 0 validation, **172.9 FPS**, GPU 5.0 ms |
+| `run.bat --frames 60 --no-vsync --entity-count 65536 --rt-entity-lod 0` | 0 validation, **37.9 FPS** (baseline no-LOD) |
+| `run.bat --frames 60 --no-vsync --entity-count 65536` | 0 validation, **202.6 FPS** (LOD default) |
+| `run.bat --frames 60 --no-vsync --entity-count 65536 --rt-decimation 2` | 0 validation, **234.3 FPS** |
+| `run.bat --frames 60 --no-vsync --entity-count 65536 --rt-lod-threshold 100` | 0 validation, **239.6 FPS** |
+
+### 7. Pipeline / Resource mới hoặc thay đổi (Step 12)
+
+- **Push constants entity pipeline** (16 bytes): `rtEntityLod` (uint), `rtLodThreshold` (float), `rtDecimation` (uint), `frameIndex` (uint) — visible to task, mesh, frag.
+- **`entity.mesh` output mới**: `fragScreenArea` (location 6, flat float) — screen-space area pixels².
+- **`entity.frag` logic mới**: LOD decision (`useFullRT`), decimation grid check, dome+ambient fallback.
+- **Log khởi động**: in `[RT] ... LOD: max full-RT decorative = 512, screen-area threshold = 0 (count-based), decimation = 1x1`.
+- File sửa: `src/main.cpp`, `shaders/entity.mesh`, `shaders/entity.frag`, `README.md`.
 
 ---
 

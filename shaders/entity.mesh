@@ -4,8 +4,8 @@
 // One mesh workgroup = 64 invocations; invocation i reads the i-th entity of
 // its visible-list slice (baseIndex + i), fetches the EntityGPU from the SSBO
 // (set 0 binding 4) and emits one rotated, tinted quad = 4 vertices + 2
-// triangles. Per-entity texture index and tint travel to entity.frag as
-// per-vertex outputs (no per-draw push constants needed).
+// triangles. Per-entity texture index, tint, rotation, and screen-space area
+// travel to entity.frag as per-vertex outputs.
 // max_vertices / max_primitives are the TOTAL workgroup budget:
 // 64 * 4 = 256 vertices, 64 * 2 = 128 triangles (RX 7600 limits: 256 / 256).
 #extension GL_EXT_mesh_shader : require
@@ -45,6 +45,14 @@ struct BatchPayload {
 
 taskPayloadSharedEXT BatchPayload payload;
 
+// Push constants for RT LOD (16 bytes).
+layout(push_constant) uniform EntityLodPush {
+    uint rtEntityLod;      // max decorative entities with full RT (0 = all)
+    float rtLodThreshold;  // screen-space area threshold (pixels^2), 0 = count-based
+    uint rtDecimation;     // pixel decimation factor (1, 2, 4, 8, 16)
+    uint frameIndex;       // current frame index
+} lodPush;
+
 // Outputs consumed by entity.frag.
 layout(location = 0) out vec4 fragTint[];
 layout(location = 1) out vec2 fragTexCoord[];
@@ -52,6 +60,7 @@ layout(location = 2) out vec2 fragLocalPos[];
 layout(location = 3) out vec2 fragWorldPos[];
 layout(location = 4) flat out uint fragTextureIndex[];
 layout(location = 5) flat out float fragRot[];
+layout(location = 6) flat out float fragScreenArea[];  // screen-space area in pixels^2
 
 // PCG hash -> hue in [0, 1) from the entity index (flags bit 0 = tinted).
 float hash11(uint v) {
@@ -109,6 +118,14 @@ void main() {
         vec2(1.0, 1.0),
         vec2(0.0, 1.0));
 
+    // Compute screen-space area (pixels^2) from scale and projection.
+    // viewProj[0][0] = fx (pixels per world unit at center), viewProj[1][1] = fy.
+    // For a quad of size 'scale', screen width ~ scale * fx, height ~ scale * fy.
+    // Area ~ scale^2 * |fx * fy|. Use absolute value since projection may flip Y.
+    const float projScaleX = abs(camera.viewProj[0][0]);
+    const float projScaleY = abs(camera.viewProj[1][1]);
+    const float screenArea = e.scale * e.scale * projScaleX * projScaleY;
+
     for (uint i = 0u; i < 4u; ++i) {
         const vec2 corner = corners[i];
         const vec2 localScaled = corner * e.scale;
@@ -124,6 +141,7 @@ void main() {
         fragWorldPos[v + i] = world;
         fragTextureIndex[v + i] = texIndex;
         fragRot[v + i] = e.rot;
+        fragScreenArea[v + i] = screenArea;
     }
 
     // Two triangles covering the quad; culling is disabled in the pipeline.

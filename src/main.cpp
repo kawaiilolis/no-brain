@@ -185,9 +185,14 @@ constexpr uint32_t kEntityFlagTinted = 1u << 0;     // random hue tint in entity
 constexpr VkDeviceSize kEntityIndirectArgsOffset = 0;  // VkDrawMeshTasksIndirectCommandEXT at args[0..11]
 
 // Step 11: RT sampling defaults / flags.
-constexpr uint32_t kDefaultRtSamples = 4;  // 1 (A/B baseline), 2, 4, 8
-constexpr float kLightDiskRadius = 0.16f;  // world-space radius of the light disk for soft shadows
+constexpr uint32_t kDefaultRtSamples = 4;       // 1 (A/B baseline), 2, 4, 8
+constexpr float kLightDiskRadius = 0.16f;       // world-space radius of the light disk for soft shadows
 constexpr uint32_t kMaxReflectionBlurRays = 2;  // extra rays when --rt-samples is small
+
+// Step 12: RT LOD / decimation for decorative entities (mass scale optimization).
+constexpr uint32_t kDefaultRtEntityLod = 512;   // max decorative entities with full RT shading (0 = all)
+constexpr float kDefaultRtLodThreshold = 0.0f;  // screen-space area threshold (pixels^2); 0 = use count-based
+constexpr uint32_t kDefaultRtDecimation = 1;    // pixel decimation for decorative (1=full, 2=2x2 block, 4=4x4)
 
 // Step 9 (per-stage GPU timestamps) + Step 11 (fragment/mesh / RT pass): one
 // start/end pair per stage per frame slot.
@@ -1000,11 +1005,15 @@ class VulkanApp {
 public:
     explicit VulkanApp(int maxFrames, bool mlpEnabled, bool forceLegacyParticles,
                        bool noVsync, bool tlasRebuild, uint32_t rtSamples,
-                       bool reflections, uint32_t entityCount, uint32_t particleCount)
+                       bool reflections, uint32_t entityCount, uint32_t particleCount,
+                       uint32_t rtEntityLod, float rtLodThreshold, uint32_t rtDecimation)
         : rtSamples_(rtSamples),
           reflections_(reflections),
           entityCount_(entityCount),
           particleCount_(particleCount),
+          rtEntityLod_(rtEntityLod),
+          rtLodThreshold_(rtLodThreshold),
+          rtDecimation_(rtDecimation),
           particleWorkgroups_((particleCount + kParticleWorkgroupSize - 1) /
                               kParticleWorkgroupSize),
           particleMeshWorkgroups_((particleCount + kParticleMeshInvocations - 1) /
@@ -2526,9 +2535,10 @@ private:
     //   entity.task   -> 1 task workgroup per 64-entity batch (defensive 0-emit)
     //   entity.mesh   -> 64 invocations, each expands one EntityGPU into 4 vertices
     //                    + 2 triangles, 256 vertices / 128 triangles per workgroup
-    //   entity.frag   -> bindless texture + tint + one ray query per fragment
-    // No vertex buffers, no push constants: per-entity data travels through the
-    // SSBOs and the task payload. Straight-alpha blending like the sprite pipeline.
+    //   entity.frag   -> bindless texture + tint + RT LOD ray queries
+    // No vertex buffers; per-entity data travels through SSBOs and task payload.
+    // Push constants (16 bytes): LOD params for entity.frag (rtEntityLod, rtLodThreshold,
+    // rtDecimation, frameIndex). Straight-alpha blending like the sprite pipeline.
     void createEntityPipeline() {
         const std::filesystem::path taskPath = findAsset("shaders/entity.task.spv");
         const std::filesystem::path meshPath = findAsset("shaders/entity.mesh.spv");
@@ -2611,10 +2621,20 @@ private:
         dynamicState.dynamicStateCount = 2;
         dynamicState.pDynamicStates = dynamicStates;
 
+        // Push constant for RT LOD parameters (16 bytes): visible to task, mesh, frag.
+        VkPushConstantRange pushConstantRange{};
+        pushConstantRange.stageFlags = VK_SHADER_STAGE_TASK_BIT_EXT |
+                                       VK_SHADER_STAGE_MESH_BIT_EXT |
+                                       VK_SHADER_STAGE_FRAGMENT_BIT;
+        pushConstantRange.offset = 0;
+        pushConstantRange.size = 16;  // uint32 rtEntityLod, float rtLodThreshold, uint32 rtDecimation, uint32 frameIndex
+
         VkPipelineLayoutCreateInfo layoutInfo{};
         layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         layoutInfo.setLayoutCount = 1;
         layoutInfo.pSetLayouts = &descriptorSetLayout_;
+        layoutInfo.pushConstantRangeCount = 1;
+        layoutInfo.pPushConstantRanges = &pushConstantRange;
         check(vkCreatePipelineLayout(device_, &layoutInfo, nullptr,
                                      &entityPipelineLayout_),
               "vkCreatePipelineLayout(entity)");
@@ -2648,7 +2668,7 @@ private:
                   << kDecorativeBatchSize << " entities/workgroup = " << (kDecorativeBatchSize * 4)
                   << " vertices + " << (kDecorativeBatchSize * 2)
                   << " triangles, indirect args from entity_cull.comp, bindless texture + tint, "
-                     "1 ray query/fragment, straight-alpha blend).\n";
+                     "RT LOD via push constants, straight-alpha blend).\n";
     }
 
     // Step 5 (compute particles): standalone compute pipeline. Its pipeline layout
@@ -4262,7 +4282,12 @@ private:
                      "     geometry   : sprite.frag (gameplay sprites), entity.frag (" << entityCount_
                   << " decorative entities), background.frag (floor, TLAS "
                   << totalTlasInstanceCount_ << " instances: " << kRtEntityInstanceCount
-                  << " gameplay + " << entityCount_ << " decorative)\n";
+                  << " gameplay + " << entityCount_ << " decorative)\n"
+                     "     LOD        : max full-RT decorative = " << rtEntityLod_
+                  << (rtEntityLod_ == 0 ? " (all)" : "")
+                  << ", screen-area threshold = " << rtLodThreshold_
+                  << (rtLodThreshold_ > 0.0f ? " px^2" : " (count-based)")
+                  << ", decimation = " << rtDecimation_ << "x" << rtDecimation_ << "\n";
     }
 
     // Step 9: upload the 6 gameplay entities (player + 4 FSM/MLP enemies + object,
@@ -5169,6 +5194,18 @@ private:
             // render pass starts. entity.task culls empty batches defensively and
             // emits 1 mesh workgroup per 64-entity batch; entity.mesh expands each
             // entity into a textured, tinted quad (4 vertices + 2 triangles).
+            // Push RT LOD constants for entity.frag (and mesh for screen-space area).
+            struct EntityLodPush {
+                uint32_t rtEntityLod;
+                float rtLodThreshold;
+                uint32_t rtDecimation;
+                uint32_t frameIndex;
+            };
+            EntityLodPush lodPush{rtEntityLod_, rtLodThreshold_, rtDecimation_, frameIndex};
+            vkCmdPushConstants(commandBuffer, entityPipelineLayout_,
+                               VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(lodPush), &lodPush);
+
             vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               entityPipeline_);
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -6476,6 +6513,10 @@ private:
     bool reflections_ = false;
     uint32_t entityCount_ = kDefaultEntityCount;
     uint32_t particleCount_ = kDefaultParticleCount;
+    // Step 12: RT LOD / decimation parameters (runtime, from command line).
+    uint32_t rtEntityLod_ = kDefaultRtEntityLod;
+    float rtLodThreshold_ = kDefaultRtLodThreshold;
+    uint32_t rtDecimation_ = kDefaultRtDecimation;
     uint32_t particleWorkgroups_ = 0;
     uint32_t particleMeshWorkgroups_ = 0;
     uint32_t entityUpdateWorkgroups_ = 0;
@@ -6694,6 +6735,9 @@ int main(int argc, char** argv) {
     uint32_t rtSamples = kDefaultRtSamples;
     uint32_t entityCount = kDefaultEntityCount;
     uint32_t particleCount = kDefaultParticleCount;
+    uint32_t rtEntityLod = kDefaultRtEntityLod;
+    float rtLodThreshold = kDefaultRtLodThreshold;
+    uint32_t rtDecimation = kDefaultRtDecimation;
 
     auto parseUnsigned = [](const char* text, uint32_t& out) -> bool {
         if (text == nullptr || *text == '\0' || *text == '-') {
@@ -6742,6 +6786,29 @@ int main(int argc, char** argv) {
                 return EXIT_FAILURE;
             }
             entityCount = value;
+        } else if (argument == "--rt-entity-lod" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value > kMaxSupportedEntityCount) {
+                std::cerr << "--rt-entity-lod expects 0.." << kMaxSupportedEntityCount << " (0 = all entities full RT)\n";
+                return EXIT_FAILURE;
+            }
+            rtEntityLod = value;
+        } else if (argument == "--rt-lod-threshold" && i + 1 < argc) {
+            char* end = nullptr;
+            errno = 0;
+            float value = std::strtof(argv[++i], &end);
+            if (errno != 0 || end == argv[i] || *end != '\0' || value < 0.0f) {
+                std::cerr << "--rt-lod-threshold expects a non-negative float (screen-space pixels^2)\n";
+                return EXIT_FAILURE;
+            }
+            rtLodThreshold = value;
+        } else if (argument == "--rt-decimation" && i + 1 < argc) {
+            uint32_t value = 0;
+            if (!parseUnsigned(argv[++i], value) || value == 0 || (value & (value - 1)) != 0 || value > 16) {
+                std::cerr << "--rt-decimation expects a power of two between 1 and 16\n";
+                return EXIT_FAILURE;
+            }
+            rtDecimation = value;
         } else if (argument == "--particle-count" && i + 1 < argc) {
             uint32_t value = 0;
             if (!parseUnsigned(argv[++i], value) || value == 0 ||
@@ -6757,7 +6824,7 @@ int main(int argc, char** argv) {
             std::cout << "Usage: vulkan_and_game [--frames N] [--fsm] [--legacy-particles] "
                          "[--no-vsync] [--tlas-rebuild]\n"
                          "       [--rt-samples N] [--reflections] [--entity-count K] "
-                         "[--particle-count P]\n"
+                         "[--particle-count P] [--rt-entity-lod K] [--rt-lod-threshold F] [--rt-decimation N]\n"
                          "  --frames N           render N frames, then exit (0 = run until window closes)\n"
                          "  --fsm                disable the GPU MLP policy and use the pure C++ FSM only\n"
                          "  --legacy-particles   use the old particle.vert instanced quad draw instead of\n"
@@ -6767,7 +6834,10 @@ int main(int argc, char** argv) {
                          "  --rt-samples N       shadow rays per RT pixel: 1 (A/B baseline), 2, 4 (default), 8\n"
                          "  --reflections        enable floor RT reflections in background.frag\n"
                          "  --entity-count K     decorative GPU entities (multiple of 64, default 4096)\n"
-                         "  --particle-count P   particles (multiple of 64, default 16384)\n";
+                         "  --particle-count P   particles (multiple of 64, default 16384)\n"
+                         "  --rt-entity-lod K    max decorative entities with full RT (0 = all, default 512)\n"
+                         "  --rt-lod-threshold F screen-space area threshold (pixels^2, 0 = count-based)\n"
+                         "  --rt-decimation N    pixel decimation for decorative (1,2,4,8,16; default 1)\n";
             return EXIT_SUCCESS;
         } else {
             std::cerr << "Unknown or incomplete argument: " << argument << "\n";
@@ -6780,11 +6850,15 @@ int main(int argc, char** argv) {
                                           : "release build")
               << ", " << kWidth << "x" << kHeight << ", rt-samples=" << rtSamples
               << ", reflections=" << (reflections ? "on" : "off")
-              << ", entities=" << entityCount << ", particles=" << particleCount << ")\n";
+              << ", entities=" << entityCount << ", particles=" << particleCount
+              << ", rt-entity-lod=" << rtEntityLod
+              << ", rt-lod-threshold=" << rtLodThreshold
+              << ", rt-decimation=" << rtDecimation << ")\n";
 
     try {
         VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild,
-                      rtSamples, reflections, entityCount, particleCount);
+                      rtSamples, reflections, entityCount, particleCount,
+                      rtEntityLod, rtLodThreshold, rtDecimation);
         app.run();
     } catch (const std::exception& error) {
         std::cerr << "FATAL: " << error.what() << "\n";
