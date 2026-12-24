@@ -2764,9 +2764,9 @@ Tất cả cờ gameplay đều có trong `--help`.
 - **Mới**: `tests/game_logic_test.cpp` (82 check logic thuần C++: bullet pool/va chạm, `Dead` là FSM state thật, 1 timer hồi sinh, edge-trigger + `invulnTimer`, log contract, win/lose, `makeBulletEntity`) và `tests/README.md` (cách build/run standalone bằng g++ hoặc qua CMake)
 - **Sửa**: `CMakeLists.txt` (thêm `option(BUILD_GAME_LOGIC_TEST ... OFF)` + target `game_logic_test`; mặc định OFF nên `build.bat`/target `all` không đổi)
 - **Sửa**: `README.md` (nội dung này)
-- **Dọn dẹp**: `9c1002f` nối `--invuln-time` vào logic sát thương (`processEnemyPlayerDamage` nhận thêm `invulnTime`), `--help` liệt kê đủ 8 cờ gameplay, xử lý `EnemyState::Dead` trong switch tint, bỏ các barrier V1 còn sót từ Step 14; gỡ `vk_probe_step13.cpp/.exe` (file ignored) khỏi thư mục repo.
-- **Commit Step 16b**: `3a91588` (bullet draw worker 1 + `--player-hp`/`--enemy-hp`), `58673a6` (`Dead` là FSM/MLP state thật, 1 timer hồi sinh), `3e37fa4` (edge-trigger, blink 8 Hz, bỏ `updateBullets` trùng, warning), `6943c4a` (TLAS không suy biến + README trung thực), `acf620d` (test logic + CMake option)
-- **Ghi chú tag**: `step16-gameplay-hp-bullets-clean` (`eca15fc`) là **bản Step 16 ban đầu** — còn các lỗi được sửa ở Step 16b (bullet loop ngoài nhánh worker → validation error/crash, `--player-hp`/`--enemy-hp` bị bỏ qua, MLP hồi sinh enemy chết, `stateTime` cộng 2 lần, chưa edge-trigger, chưa blink, `updateBullets` gọi 2 lần, TLAS suy biến với enemy `Dead`, 6 warning trong `game.cpp`). Tag **`step16b-gameplay-fixed`** là bản đã sửa đầy đủ các lỗi đó.
+- **Dọn dẹp**: `a3ecc60` nối `--invuln-time` vào logic sát thương (`processEnemyPlayerDamage` nhận thêm `invulnTime`), `--help` liệt kê đủ 8 cờ gameplay, xử lý `EnemyState::Dead` trong switch tint, bỏ các barrier V1 còn sót từ Step 14; gỡ `vk_probe_step13.cpp/.exe` (file ignored) khỏi thư mục repo.
+- **Commit Step 16b**: `5f885ba` (bullet draw worker 1 + `--player-hp`/`--enemy-hp`), `a3069d7` (`Dead` là FSM/MLP state thật, 1 timer hồi sinh), `b983683` (edge-trigger, blink 8 Hz, bỏ `updateBullets` trùng, warning), `1c877ed` (TLAS không suy biến + README trung thực), `30bd44d` (test logic + CMake option)
+- **Ghi chú tag**: `step16-gameplay-hp-bullets-clean` (`cf79e05`) là **bản Step 16 ban đầu** — còn các lỗi được sửa ở Step 16b (bullet loop ngoài nhánh worker → validation error/crash, `--player-hp`/`--enemy-hp` bị bỏ qua, MLP hồi sinh enemy chết, `stateTime` cộng 2 lần, chưa edge-trigger, chưa blink, `updateBullets` gọi 2 lần, TLAS suy biến với enemy `Dead`, 6 warning trong `game.cpp`). Tag **`step16b-gameplay-fixed`** là bản đã sửa đầy đủ các lỗi đó.
 
 ### Mở rộng 21 — Step 17: UI text bằng bitmap font atlas
 
@@ -2887,31 +2887,31 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 
 | Commit | Tag | Mục | Nội dung |
 |---|---|---|---|
-| `faca3e7` | — | — | Initial commit |
-| `8a35671` | — | Mở rộng 1–3 | Vertex/index buffer, MVP uniform descriptors, textured sprite |
-| `19b10cc` | — | Mở rộng 4 | WASD/arrow input + delta-time game loop |
-| `bde9ab5` | — | Mở rộng 5 | Multiple sprites, camera UBO, per-sprite model push constants |
-| `f93b113` | — | Mở rộng 6 | AABB collision + enemy FSM AI + state tint push constants |
-| `1f7358f` | — | Mở rộng 7 | Bindless multi-texture với descriptor indexing |
-| `6a20475` | — | Mở rộng 8 | GPU compute particle simulation (SSBO + instanced draw) |
-| `bfc59d9` | — | Mở rộng 9 | `VK_KHR_ray_query` 2D shadows/lighting + BLAS/TLAS |
-| `fb16e7a` | `step7-mlp-clean` | Mở rộng 10 | GPU compute MLP cho enemy decisions + FSM fallback |
-| `a4652b9` | `step8-mesh-multithread` | Mở rộng 11 | `VK_EXT_mesh_shader` particle pipeline + multi-thread command recording |
-| `2690723` | `step9-gpu-driven-entities` | Mở rộng 12 | GPU-driven decorative entities + GPU-written TLAS |
-| `8b1e4ba` | `step10-tlas-timeline-cache-allocator-novsync` | Mở rộng 13 | TLAS incremental update, timeline semaphore, pipeline cache, memory allocator, `--no-vsync` |
-| `96c7980`, `a2fde8c` | — | — | Cập nhật README |
-| `605baf0` | — | Mở rộng 14 | RT soft shadows/reflections, runtime scale flags, CPU/GPU profiling |
-| `becf953` | `step12-rt-lod-decimation-mass-entities`, `step12-rtlod-clean` | Mở rộng 15 | RT LOD/decimation cho mass entities |
-| `4268b6c` | `step13a-budget-alloc-clean` | Mở rộng 16–17 | Sub-allocator device-local, `VK_EXT_memory_budget`, worker imbalance detection, descriptor buffer extension (usage deferred) |
-| `98824e1` | — | — | Dọn dẹp: bỏ probe files khỏi tracking, ignore `vk_probe_*` và `*.exe` |
-| `d95cdff` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Dynamic rendering + Synchronization2 (Vulkan 1.3) |
-| `e594a60` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Sync2 barrier fix for swapchain transition (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT) |
-| `98b6e1e` | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation cho phản chiếu sàn (`--reflection-decimation`) |
-| `eca15fc` | `step16-gameplay-hp-bullets-clean` | Mở rộng 20 | Gameplay loop: HP, đạn, enemy chết/hồi sinh, thắng/thua |
-| `a2ec536` | `step16b-gameplay-fixed` | Mở rộng 20 | Step 16b: sửa bullet/HP/Dead/edge-trigger/blink/TLAS + test logic |
-| `afbcdf2` | — | Mở rộng 21 | Step 17: font atlas (tools/generate_font.py) + bindless slot 4 + 112-byte push constant |
-| `015be0f` | — | Mở rộng 21 | Step 17: sprite shaders (uvRect, uiFlags) + HUD text renderer (HP/TIME/YOU WIN/LOST/hint) |
-| `0f54f0b` | `step17-ui-text-clean` | Mở rộng 21 | Step 17: README docs + screenshots + validation results |
+| `3428691` | — | — | Initial commit |
+| `d2e5838` | — | Mở rộng 1–3 | Vertex/index buffer, MVP uniform descriptors, textured sprite |
+| `0b1c714` | — | Mở rộng 4 | WASD/arrow input + delta-time game loop |
+| `8a2b44a` | — | Mở rộng 5 | Multiple sprites, camera UBO, per-sprite model push constants |
+| `dce7466` | — | Mở rộng 6 | AABB collision + enemy FSM AI + state tint push constants |
+| `cbed659` | — | Mở rộng 7 | Bindless multi-texture với descriptor indexing |
+| `3baf091` | — | Mở rộng 8 | GPU compute particle simulation (SSBO + instanced draw) |
+| `91e84ea` | — | Mở rộng 9 | `VK_KHR_ray_query` 2D shadows/lighting + BLAS/TLAS |
+| `e41c841` | `step7-mlp-clean` | Mở rộng 10 | GPU compute MLP cho enemy decisions + FSM fallback |
+| `9dad34e` | `step8-mesh-multithread` | Mở rộng 11 | `VK_EXT_mesh_shader` particle pipeline + multi-thread command recording |
+| `55cf611` | `step9-gpu-driven-entities` | Mở rộng 12 | GPU-driven decorative entities + GPU-written TLAS |
+| `d829b01` | `step10-tlas-timeline-cache-allocator-novsync` | Mở rộng 13 | TLAS incremental update, timeline semaphore, pipeline cache, memory allocator, `--no-vsync` |
+| `90cf6f4`, `ba76ed2` | — | — | Cập nhật README |
+| `aba6d67` | — | Mở rộng 14 | RT soft shadows/reflections, runtime scale flags, CPU/GPU profiling |
+| `1809052` | `step12-rt-lod-decimation-mass-entities`, `step12-rtlod-clean` | Mở rộng 15 | RT LOD/decimation cho mass entities |
+| `b71dcfe` | `step13a-budget-alloc-clean` | Mở rộng 16–17 | Sub-allocator device-local, `VK_EXT_memory_budget`, worker imbalance detection, descriptor buffer extension (usage deferred) |
+| `4f3c035` | — | — | Dọn dẹp: bỏ probe files khỏi tracking, ignore `vk_probe_*` và `*.exe` |
+| `f2c6342` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Dynamic rendering + Synchronization2 (Vulkan 1.3) |
+| `a651b91` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Sync2 barrier fix for swapchain transition (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT) |
+| `b80ca21` | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation cho phản chiếu sàn (`--reflection-decimation`) |
+| `cf79e05` | `step16-gameplay-hp-bullets-clean` | Mở rộng 20 | Gameplay loop: HP, đạn, enemy chết/hồi sinh, thắng/thua |
+| `75cef48` | `step16b-gameplay-fixed` | Mở rộng 20 | Step 16b: sửa bullet/HP/Dead/edge-trigger/blink/TLAS + test logic |
+| `ad5e33e` | — | Mở rộng 21 | Step 17: font atlas (tools/generate_font.py) + bindless slot 4 + 112-byte push constant |
+| `6d77bcf` | — | Mở rộng 21 | Step 17: sprite shaders (uvRect, uiFlags) + HUD text renderer (HP/TIME/YOU WIN/LOST/hint) |
+| `c22ecfe` | `step17-ui-text-clean` | Mở rộng 21 | Step 17: README docs + screenshots + validation results |
 
 
 ### Mở rộng 22 — Step 18: âm thanh bằng miniaudio
