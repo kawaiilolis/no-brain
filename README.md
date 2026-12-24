@@ -2736,7 +2736,15 @@ Tất cả cờ gameplay đều có trong `--help`.
 | `--rt-decimation 4 --rt-entity-lod 0 --rt-lod-threshold 10` | 0 issue, ~467 FPS |
 | `--particle-count 1024` | 0 issue, ~459 FPS |
 | Tất cả cờ kết hợp (`--reflections --rt-samples 8 --reflection-decimation 4 --entity-count 65536 --fsm --legacy-particles --tlas-rebuild --descriptor-buffer`) | 0 issue, ~129 FPS, GPU 5.58 ms |
-| Win test `--frames 3000 --no-vsync --survive-time 5` | log `[Game] WON - Survived 5 seconds!`, 0 issue, ~595 FPS, GPU 1.35 ms |
+| Win test `--frames 3000 --no-vsync --survive-time 5` | log `[Game] WON - Survived 5 seconds!` đúng 1 lần, 0 issue, ~595 FPS, GPU 1.35 ms |
+| Live: bắn đạn + enemy chết/hồi sinh (`--frames 12000 --no-vsync --invuln-time 5`) | 5 phát bắn qua slot 0/1, 3 đạn trúng `enemy[1]` → HP 2/3, 1/3, 0/3 (frame 3240, 3360, 3540); `[Enemy] enemy[1] dead -> respawn in 3.0s` đúng 1 lần (frame 3540), `[Enemy] enemy[1] respawned at home (-1.15, 0.50) with HP 3/3` đúng 1 lần (frame 5520 ≈ 3.0 s sau); `Bullet draw summary: 704 bullet draws over 12000 frames (worker 0: 0, worker 1: 704; ...)`; 0 issue |
+| Live: `--enemy-hp 5` (`--frames 14000 --no-vsync --invuln-time 5 --enemy-hp 5`) | 5 phát trúng `enemy[1]` → HP 4/5 → 3/5 → 2/5 → 1/5 → 0/5 rồi mới chết (frame 3120..4140); dead 1 lần, respawn 1 lần (frame 6180 ≈ 3.07 s sau); `Bullet draw summary: 221 bullet draws ... (worker 0: 0, worker 1: 221)`; 0 issue |
+| Live: `--fsm --player-hp 1 --invuln-time 0.5` (`--frames 12000 --no-vsync --fsm --player-hp 1 --invuln-time 0.5`) | 1 dòng `[Combat] player hit by enemy[1] -> HP 0/1, invuln=0.50s (overlap edge)` (frame 3120) → `[Game] LOST - Player HP reached 0` đúng 1 lần cùng frame; đứng yên trong enemy `Attack` suốt phần còn lại (~13 s) không mất thêm HP, không có `[Combat]` thứ 2; 0 issue |
+| Live: blink (`--frames 10000 --no-vsync --fsm --player-hp 10 --invuln-time 5`) | 240 mẫu pixel trên sprite player trong 2.03 s: mean kênh xanh 174.4 (bình thường) ↔ 106.2 (tint đỏ nhạt); 124/240 mẫu tinted, 32 lần chuyển trạng thái, 16 cạnh lên, chu kỳ trung bình 125.1 ms = **8.00 Hz** (ảnh chụp màn hình xen kẽ TINTED/normal); chỉ 1 `[Combat]` (HP 9/10); 0 issue |
+| Live: `--fsm --invuln-time 0.1 --player-hp 10` (đứng trong `Attack`) | 14 000 frame (~22 s), chỉ 3 lần trúng: frame 3180 (enemy[1] → 9/10), frame 3420 và 4080 (enemy[2] → 8/10, 7/10; cách nhau ~0.35 s và ~0.97 s do tách ra chạm lại), sau đó không mất thêm HP → không phải 1 HP/frame; 0 issue |
+| Live: `--fsm --invuln-time 0.1 --player-hp 3` (re-engage) | 3 lần trúng ở frame 3120 (enemy[1] → 2/3), 3360 và 3960 (enemy[2] → 1/3, 0/3; cách ~0.35 s và ~0.9 s) → `[Game] LOST - Player HP reached 0` đúng 1 lần; 0 issue |
+| Live: resize cửa sổ (960×620 → 1500×860 → 1000×640, `--frames 9000 --no-vsync`) | 0 issue validation, `Bullet draw summary: 0 ...`; ảnh chụp màn hình ở cả 3 kích thước đều đúng tỉ lệ |
+| Game logic tests (`tests/game_logic_test.cpp`: standalone `g++ -std=c++20 -Wall -Wextra`, và CMake `-DBUILD_GAME_LOGIC_TEST=ON`) | build 0 warning; chạy `==== 82/82 checks passed, 0 FAILED ====` (rc=0) |
 | Sync / Best Practices validation (`sync_default`, `sync_fsm_legacy`) | 0 VUID, 0 SYNC-HAZARD, 0 WRITE_AFTER_READ; Best Practices chỉ còn cảnh báo sub-allocation `vkBindBufferMemory` cho buffer nhỏ < 1 MiB (như cũ) + thông báo env-injected layer |
 
 #### 6. Hiệu năng (RX 7600, 4096 entity, 60 frame, `--no-vsync`, đo trên bản Step 16b)
@@ -2752,8 +2760,11 @@ Tất cả cờ gameplay đều có trong `--help`.
 - **Sửa**: `src/game.cpp` (logic đạn, sát thương edge-trigger, bất tử + blink, `Dead` là trạng thái FSM thật với 1 timer hồi sinh duy nhất trong `updateEnemyRespawn`, thắng/thua, log `[Bullet]`/`[Combat]`/`[Enemy]`)
 - **Sửa**: `src/main.cpp` (8 cờ mới, tham số constructor, `makePlayerEntity`/`makeEnemyEntity` nhận HP, log `[Step 16] HP init`, bỏ block `maxHp == 0` không tới được, bỏ lời gọi `updateBullets` trùng, vẽ đạn chỉ ở worker 1 sau particle, `entityTint` blink 8 Hz, bỏ qua enemy `Dead` trong `updateGame`/`applyMlpDecisions`, đếm draw đạn theo worker)
 - **Sửa**: `shaders/write_tlas_instances.comp` (enemy `Dead`/`scale <= 0` ghi hộp nhỏ không suy biến ở `z = -100`, giữ nguyên số instance TLAS)
+- **Mới**: `tests/game_logic_test.cpp` (82 check logic thuần C++: bullet pool/va chạm, `Dead` là FSM state thật, 1 timer hồi sinh, edge-trigger + `invulnTimer`, log contract, win/lose, `makeBulletEntity`) và `tests/README.md` (cách build/run standalone bằng g++ hoặc qua CMake)
+- **Sửa**: `CMakeLists.txt` (thêm `option(BUILD_GAME_LOGIC_TEST ... OFF)` + target `game_logic_test`; mặc định OFF nên `build.bat`/target `all` không đổi)
 - **Sửa**: `README.md` (nội dung này)
 - **Dọn dẹp**: `9c1002f` nối `--invuln-time` vào logic sát thương (`processEnemyPlayerDamage` nhận thêm `invulnTime`), `--help` liệt kê đủ 8 cờ gameplay, xử lý `EnemyState::Dead` trong switch tint, bỏ các barrier V1 còn sót từ Step 14; gỡ `vk_probe_step13.cpp/.exe` (file ignored) khỏi thư mục repo.
+- **Commit Step 16b**: `3a91588` (bullet draw worker 1 + `--player-hp`/`--enemy-hp`), `58673a6` (`Dead` là FSM/MLP state thật, 1 timer hồi sinh), `3e37fa4` (edge-trigger, blink 8 Hz, bỏ `updateBullets` trùng, warning), `6943c4a` (TLAS không suy biến + README trung thực), `acf620d` (test logic + CMake option)
 - **Ghi chú tag**: `step16-gameplay-hp-bullets-clean` (`eca15fc`) là **bản Step 16 ban đầu** — còn các lỗi được sửa ở Step 16b (bullet loop ngoài nhánh worker → validation error/crash, `--player-hp`/`--enemy-hp` bị bỏ qua, MLP hồi sinh enemy chết, `stateTime` cộng 2 lần, chưa edge-trigger, chưa blink, `updateBullets` gọi 2 lần, TLAS suy biến với enemy `Dead`, 6 warning trong `game.cpp`). Tag **`step16b-gameplay-fixed`** là bản đã sửa đầy đủ các lỗi đó.
 
 ---
