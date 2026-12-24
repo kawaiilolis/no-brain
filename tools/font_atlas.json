@@ -1,0 +1,27 @@
+{
+  "atlas": "textures/font_atlas.png",
+  "atlas_width": 512,
+  "atlas_height": 192,
+  "columns": 16,
+  "rows": 6,
+  "cell_px": 32,
+  "first_codepoint": 32,
+  "last_codepoint": 127,
+  "glyph_count": 96,
+  "index_rule": "index = codepoint - first_codepoint; col = index % columns; row = index // columns",
+  "uv_rect_glsl": "u0 = col / columns, v0 = row / rows, u1 = (col+1) / columns, v1 = (row+1) / rows (v=0 is the top row)",
+  "font_file": "consolab.ttf",
+  "font_px": 26,
+  "ascent_px": 20,
+  "descent_px": 7,
+  "advance_px": 14.0,
+  "advance_ratio": 0.4375,
+  "ink_bounds_px_anchor_mm": [
+    -7,
+    -14,
+    8,
+    12
+  ],
+  "placeholder_codepoints": [],
+  "padding_px": 2
+}
