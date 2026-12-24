@@ -1,0 +1,4 @@
+# Windows batch scripts must keep CRLF line endings, otherwise cmd.exe
+# cannot resolve "call :label" and the scripts fail.
+*.bat text eol=crlf
+*.cmd text eol=crlf
