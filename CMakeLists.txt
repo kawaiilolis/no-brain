@@ -224,3 +224,20 @@ add_custom_command(
             "${CMAKE_CURRENT_SOURCE_DIR}/textures" "$<TARGET_FILE_DIR:vulkan_and_game>/textures"
     COMMENT "Copying SPIR-V shaders and textures next to the executable"
 )
+
+# --- Optional pure-C++ game logic regression tests (Step 16b) ----------------
+# OFF by default: build.bat / the normal build stays exactly the same.
+# See tests/README.md.
+option(BUILD_GAME_LOGIC_TEST "Build tests/game_logic_test.cpp (pure C++ game logic, no Vulkan)" OFF)
+if(BUILD_GAME_LOGIC_TEST)
+    add_executable(game_logic_test
+        tests/game_logic_test.cpp
+        src/game.cpp
+    )
+    target_include_directories(game_logic_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(MSVC)
+        target_compile_options(game_logic_test PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(game_logic_test PRIVATE -Wall -Wextra)
+    endif()
+endif()
