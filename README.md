@@ -21,9 +21,10 @@ Sau đó project tiếp tục được nâng cấp qua nhiều bước nữa: **
 GPU ghi**, **TLAS incremental update + timeline semaphore + pipeline cache + memory tracker +
 `--no-vsync`**, **RT soft shadows / reflections + cờ scale runtime + profiling CPU/GPU từng stage**,
 **RT LOD / decimation cho mass entities**, **block sub-allocator + `VK_EXT_memory_budget` + phát
-hiện lệch tải worker**, **dynamic rendering + synchronization2** (Vulkan 1.3) và **reflection
-decimation** cho phản chiếu sàn và **vòng chơi gameplay** (HP, đạn, thắng/thua). Tài liệu chia làm
-hai phần: **Hướng dẫn sử dụng** (môi trường, build/chạy, cờ dòng lệnh) và **Nhật ký phát triển**
+hiện lệch tải worker**, **dynamic rendering + synchronization2** (Vulkan 1.3), **reflection
+decimation** cho phản chiếu sàn, **vòng chơi gameplay** (HP, đạn, thắng/thua), **HUD chữ bằng
+bitmap font atlas** (Step 17) và **khung âm thanh miniaudio** (Step 18 — mới ở mức API, chưa phát
+tiếng). Tài liệu chia làm hai phần: **Hướng dẫn sử dụng** (môi trường, build/chạy, cờ dòng lệnh) và **Nhật ký phát triển**
 (từng bước triển khai, phần mở rộng, chi tiết kỹ thuật và hiệu năng).
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
@@ -67,6 +68,8 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
   - [Mở rộng 18 - Step 14: Dynamic Rendering + Synchronization2](#mở-rộng-18---step-14-dynamic-rendering--synchronization2)
   - [Mở rộng 19 - Step 15: Reflection Decimation (Floor RT Reflections)](#mở-rộng-19---step-15-reflection-decimation-floor-rt-reflections)
   - [Mở rộng 20 - Step 16: Gameplay loop + HP + win/lose + bullet system](#mở-rộng-20---step-16-gameplay-loop--hp--winlose--bullet-system)
+  - [Mở rộng 21 — Step 17: UI text bằng bitmap font atlas](#mở-rộng-21--step-17-ui-text-bằng-bitmap-font-atlas)
+  - [Mở rộng 22 — Step 18: âm thanh bằng miniaudio](#mở-rộng-22--step-18-âm-thanh-bằng-miniaudio)
 - [Ghi chú khi chuyển sang Visual Studio 2022](#ghi-chú-khi-chuyển-sang-visual-studio-2022)
 - [Lỗi thường gặp](#lỗi-thường-gặp)
 - [Phụ lục A — Các mốc phát triển (commit & tag)](#phụ-lục-a--các-mốc-phát-triển-commit--tag)
@@ -96,15 +99,18 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Ghi command buffer đa luồng | 2 worker thread persistent, mỗi worker 1 `VkCommandPool` riêng trên graphics family 0 + 2 secondary command buffer (1/frame-in-flight); worker 0 record RT background + entities[0..2], worker 1 record entities[3..5] + particle task/mesh draw; main thread record primary (compute particle + MLP + TLAS) song song; primary dùng `VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS` + `vkCmdExecuteCommands`, 1 `vkQueueSubmit`/frame; join worker trước khi destroy pool lúc cleanup, resize an toàn |
 | Hiệu năng | Compute dispatch particle ~0.003–0.004 ms/frame (GPU timestamp), MLP inference ~0.010 ms/batch 4 enemy (10 batch/s), 1280×720 ~120–121 FPS kể cả ray query + mesh shader + ghi đa luồng (120 frame: 0.990 s = 121.2 FPS; A/B 600 frame: mesh 5.002 s = 120.0 FPS vs legacy 4.996 s = 120.1 FPS; 3000 frame visual test: particle avg 0.004 ms, MLP avg 0.0094 ms, 25.078 s = 119.6 FPS); cửa sổ ghi song song trung bình ~0.33 ms/frame (gồm cả phần main thread record compute + TLAS) |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Space` bắn đạn, `Esc` thoát; tốc độ tính theo `dt` (giây) |
+| UI text | Step 17 (Mở rộng 21): HUD bằng bitmap font atlas (`textures/font_atlas.png`, bindless slot 4, push constant 112 byte) — `HP`, `TIME`, `YOU WIN` / `YOU LOSE`, dòng gợi ý phím |
+| Âm thanh | Step 18 (Mở rộng 22): miniaudio đã tích hợp cùng API và 6 điểm gọi trong `main.cpp`, nhưng `audio_play()` vẫn là stub và `audio_init()` chưa được gọi ở đâu → **hiện chưa phát ra tiếng** |
 
 ### Cấu trúc
 
 ```
 vulkan_and_game/
 ├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (16 shader), copy shader/texture
-├── build.bat               # configure + build bằng MSYS2
-├── run.bat                 # đặt PATH + VK_LAYER_PATH rồi chạy
+├── build.bat               # configure + build bằng MSYS2 (đường dẫn lấy từ %MSYS2_ROOT%, tự dò nếu chưa đặt)
+├── run.bat                 # đặt PATH + VK_LAYER_PATH từ %MSYS2_ROOT% rồi chạy
 ├── .gitignore              # build/, out/, .vs/, *.user, *.exe, vk_probe_*
+├── .gitattributes          # bắt buộc CRLF cho *.bat (LF làm cmd.exe không tìm được label)
 ├── shaders/
 │   ├── sprite.vert         # vertex input (pos/color/uv) + camera UBO (viewProj + light) + push constant; xuất world pos cho ray query
 │   ├── sprite.frag         # sample textures[textureIndex] (bindless), tint FSM, ray query 1 tia/pixel tới đèn (bóng + chiếu sáng 2D)
@@ -127,22 +133,34 @@ vulkan_and_game/
 │   ├── enemy_idle.png      # badge "GUARD" vuông bo góc, xám trung tính — enemy Idle/Patrol (slot 1)
 │   ├── enemy_chase.png     # badge "CHASE" tròn, xám trung tính — enemy Chase/Attack (slot 2)
 │   ├── obstacle.png        # badge "OBSTACLE" bát giác cam — object xoay (slot 3)
+│   ├── font_atlas.png      # Step 17: bitmap font 16×6 ô 32×32 px cho HUD (bindless slot 4)
 │   └── sprite.png          # texture đơn của Mở rộng 3 (giữ lại trong repo, không còn được load)
 ├── tools/
 │   ├── generate_textures.py # script Pillow tạo 4 texture bindless
 │   ├── generate_sprite.py   # script Pillow tạo sprite.png (Mở rộng 3)
+│   ├── generate_font.py     # Step 17: script Pillow tạo textures/font_atlas.png
 │   └── train_enemy_mlp.py   # train offline MLP enemy bằng numpy (seed 0xC0FFEE) → 684 trọng số để nhúng vào C++
 ├── third_party/
-│   └── stb_image.h         # load PNG/JPG (public domain)
+│   ├── stb_image.h         # load PNG/JPG (public domain)
+│   └── miniaudio.h         # Step 18: audio single-header (public domain / MIT0)
+├── tests/
+│   ├── game_logic_test.cpp # 82 check logic thuần C++ (bullet pool, va chạm, Dead, respawn, win/lose)
+│   └── README.md           # cách build/run test độc lập bằng g++ hoặc qua CMake
 └── src/
-    ├── main.cpp            # toàn bộ 10 bước + 20 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
+    ├── main.cpp            # toàn bộ 10 bước + 22 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, fsmNextState/setEnemyState/updateEnemyBehavior/updateEnemy (FSM)
+    ├── audio.h             # Step 18: API âm thanh (audio_init / audio_play / audio_shutdown)
+    ├── audio.cpp           # Step 18: MINIAUDIO_IMPLEMENTATION + bảng tần số SFX (chưa tổng hợp âm thanh)
     ├── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
     └── sub_allocator.h     # Step 13a: block sub-allocator device-local (256MB) + leak check
 ```
 
 ### Build và chạy
+
+`build.bat` và `run.bat` lấy đường dẫn toolchain từ biến môi trường `MSYS2_ROOT`; nếu chưa đặt,
+script tự dò các thư mục `C:\msys*` / `D:\msys*` có chứa `ucrt64\bin`. Chỉ cần đặt `MSYS2_ROOT`
+khi MSYS2 nằm ở chỗ khác.
 
 ```bat
 build.bat
@@ -275,6 +293,7 @@ cmake --build build
 | `--bullet-speed V` | 0.5..20 unit/s | 4 | Tốc độ đạn |
 | `--bullet-life S` | 0.1..10 s | 2 | Tuổi thọ đạn |
 | `--survive-time S` | 1..300 s | 60 | Sống sót đủ lâu để thắng |
+| `--no-audio` | — | tắt | (Step 18) Định tắt âm thanh; **hiện chưa có tác dụng** vì `audio_play()` là stub và cờ chưa được nối vào `g_no_audio` (xem Mở rộng 22) |
 | `--help`, `-h` | — | — | In các tuỳ chọn |
 
 ---
@@ -2830,7 +2849,30 @@ Tổng:   112 byte
 
 ---
 
-## Ghi chú khi chuyển sang Visual Studio 2022
+### Mở rộng 22 — Step 18: âm thanh bằng miniaudio
+
+> **Trạng thái: mới ở mức khung — hiện chưa phát ra tiếng.** miniaudio đã được tích hợp, API và các
+> điểm gọi đã dựng sẵn, nhưng phần tổng hợp âm thanh chưa được viết. Các ý dưới đây mô tả đúng hiện
+> trạng code.
+
+- **Thư viện**: `third_party/miniaudio.h` (single-header, public domain / MIT0). `CMakeLists.txt`
+  thêm `src/audio.cpp` vào target và trỏ include tới `third_party/`.
+- **API** (`src/audio.h`, `src/audio.cpp`): `audio_init()` tạo `ma_engine` 44100 Hz / 2 kênh;
+  `audio_shutdown()` gọi `ma_engine_uninit()`; `audio_play(engine, snd_type)` với
+  `0 = fire`, `1 = hit_enemy`, `2 = enemy_death`, `3 = enemy_respawn`, `4 = player_hit`,
+  `5 = win`, `6 = lose`.
+- **Điểm gọi trong `src/main.cpp`**: bắn đạn (0), đạn trúng enemy (1), enemy hồi sinh (3),
+  player trúng đòn (4), thắng (5), thua (6). Loại `2 = enemy_death` chưa được gọi ở đâu.
+- **Việc còn lại để có tiếng thật**:
+  1. `audio_init()` và `audio_shutdown()` chưa được gọi ở bất kỳ đâu, nên engine không khởi tạo.
+  2. `audio_play()` mới dừng ở bảng `s_freqs` / `s_durations` rồi return; chưa tổng hợp buffer PCM
+     và chưa tạo `ma_sound` để phát.
+  3. Cờ `--no-audio` gán vào biến cục bộ `noAudio` chưa dùng tới và chưa gán cho `g_no_audio`,
+     nên compiler báo `variable 'noAudio' set but not used`.
+- **Kiểm tra**: `build.bat` vẫn build được (chỉ còn warning `noAudio` nêu trên); chạy `run.bat`
+  thì chưa có âm thanh.
+
+---
 
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
@@ -2912,6 +2954,4 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `ad5e33e` | — | Mở rộng 21 | Step 17: font atlas (tools/generate_font.py) + bindless slot 4 + 112-byte push constant |
 | `6d77bcf` | — | Mở rộng 21 | Step 17: sprite shaders (uvRect, uiFlags) + HUD text renderer (HP/TIME/YOU WIN/LOST/hint) |
 | `c22ecfe` | `step17-ui-text-clean` | Mở rộng 21 | Step 17: README docs + screenshots + validation results |
-
-
-### Mở rộng 22 — Step 18: âm thanh bằng miniaudio
+| `765c880` | `step18-audio-clean` | Mở rộng 22 | Step 18: khung âm thanh miniaudio (chưa tổng hợp và chưa phát tiếng) |
