@@ -85,17 +85,30 @@ void main() {
     //   * z > 0 (floor reflection rays) hits the extruded side walls / top face;
     //     zTop = e.scale * kRtBoxReflectionScale keeps the reflection height
     //     proportional to the sprite (tiny decorative sprites stay tiny)
+    //
+    // Hidden gameplay sprites (Dead enemies waiting to respawn) are uploaded
+    // with scale = 0. Using sc = 0 would make rows 0/1 all zero, i.e. a singular
+    // 3x3 transform (undefined for TLAS BUILD/UPDATE). Instead keep the instance
+    // (TLAS count unchanged) and write a valid tiny box parked far below the
+    // gameplay plane at z = -100: shadow / reflection rays only travel in
+    // z >= 0, so the parked box can never be hit, while every row stays finite
+    // and invertible (XY scale 0.001, z extent 0.001).
+    const bool hidden = e.scale <= 0.0f;
     const float c = cos(e.rot);
     const float s = sin(e.rot);
-    const float sc = e.scale;
+    const float sc = hidden ? 0.001 : e.scale;
+    const float px = hidden ? 0.0 : e.pos.x;
+    const float py = hidden ? 0.0 : e.pos.y;
+    const float tz = hidden ? -100.0 : 0.0;
 
     AsInstance inst;
-    inst.row0 = vec4(c * sc, -s * sc, 0.0, e.pos.x);
-    inst.row1 = vec4(s * sc, c * sc, 0.0, e.pos.y);
-    const float zBottom = -0.5 * kRtBoxThickness;
-    const float zTop = max(e.scale * kRtBoxReflectionScale, 0.5 * kRtBoxThickness);
+    inst.row0 = vec4(c * sc, -s * sc, 0.0, px);
+    inst.row1 = vec4(s * sc, c * sc, 0.0, py);
+    const float zBottom = hidden ? -0.0005 : -0.5 * kRtBoxThickness;
+    const float zTop = hidden ? 0.0005
+                              : max(e.scale * kRtBoxReflectionScale, 0.5 * kRtBoxThickness);
     const float zExtent = zTop - zBottom;
-    const float zCenter = 0.5 * (zTop + zBottom);
+    const float zCenter = tz + 0.5 * (zTop + zBottom);
     inst.row2 = vec4(0.0, 0.0, zExtent, zCenter);
     inst.customIndexMask = (index & 0x00FFFFFFu) | (kInstanceMask << 24);
     inst.sbtOffsetFlags = (kInstanceFlags << 24);
