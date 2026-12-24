@@ -15,6 +15,7 @@ const char* enemyStateName(EnemyState state) {
         case EnemyState::Patrol: return "Patrol";
         case EnemyState::Chase: return "Chase";
         case EnemyState::Attack: return "Attack";
+        case EnemyState::Dead: return "Dead";
     }
     return "Unknown";
 }
@@ -144,6 +145,11 @@ void runStateBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, f
             enemy.vel = {0.0f, 0.0f};
             enemy.scale = enemy.baseScale * (1.0f + 0.10f * std::sin(enemy.stateTime * 18.0f));
             break;
+        case EnemyState::Dead:
+            // Hidden until updateEnemyRespawn() brings the enemy back.
+            enemy.vel = {0.0f, 0.0f};
+            enemy.scale = 0.0f;
+            break;
     }
 }
 
@@ -171,6 +177,9 @@ EnemyState fsmNextState(const Entity& enemy, Vec2 playerPos) {
             if (dist > enemy.detectRadius) return EnemyState::Patrol;
             if (dist > enemy.attackRadius) return EnemyState::Chase;
             return EnemyState::Attack;
+        case EnemyState::Dead:
+            // Only updateEnemyRespawn() leaves Dead (after respawnTime).
+            return EnemyState::Dead;
     }
     return enemy.state;
 }
@@ -181,18 +190,26 @@ void setEnemyState(Entity& enemy, EnemyState next) {
     }
     enemy.state = next;
     enemy.stateTime = 0.0f;
-    if (next != EnemyState::Attack) {
+    if (next == EnemyState::Dead) {
+        enemy.scale = 0.0f;  // hidden until respawn
+    } else if (next != EnemyState::Attack) {
         enemy.scale = enemy.baseScale;  // stop the attack pulse when leaving Attack
     }
 }
 
 void updateEnemyBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt) {
+    if (enemy.state == EnemyState::Dead) {
+        return;  // Dead: updateEnemyRespawn() is the only place advancing stateTime
+    }
     enemy.stateTime += dt;
     enemy.rot += enemy.rotSpeed * dt;
     runStateBehavior(enemy, playerPos, bounds, dt);
 }
 
 void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt) {
+    if (enemy.state == EnemyState::Dead) {
+        return;  // Dead: updateEnemyRespawn() is the only place advancing stateTime
+    }
     enemy.stateTime += dt;
     enemy.rot += enemy.rotSpeed * dt;
     setEnemyState(enemy, fsmNextState(enemy, playerPos));
@@ -305,9 +322,11 @@ void updateEnemyRespawn(Entity enemies[], uint32_t enemyCount, float dt, float r
         if (enemy.kind != EntityKind::Enemy) continue;
 
         if (enemy.state == EnemyState::Dead) {
+            // The ONLY place stateTime is advanced while Dead (updateGame and
+            // updateEnemy*/updateEnemyBehavior skip Dead enemies).
             enemy.stateTime += dt;
             if (enemy.stateTime >= respawnTime) {
-                // Respawn!
+                // Respawn at home with full HP, back to Idle.
                 enemy.hp = enemy.maxHp;
                 enemy.pos = enemy.home;
                 enemy.state = EnemyState::Idle;
@@ -315,15 +334,24 @@ void updateEnemyRespawn(Entity enemies[], uint32_t enemyCount, float dt, float r
                 enemy.scale = enemy.baseScale;
                 enemy.vel = {0.0f, 0.0f};
                 enemy.collidingWithPlayer = false;
-                std::cout << "[Enemy] enemy[" << e << "] respawned\n";
+                std::ostringstream line;
+                line << std::fixed << std::setprecision(2)
+                     << "[Enemy] enemy[" << e << "] respawned at home ("
+                     << enemy.pos.x << ", " << enemy.pos.y << ") with HP " << enemy.hp
+                     << "/" << enemy.maxHp;
+                std::cout << line.str() << "\n";
             }
         } else if (enemy.hp <= 0 && enemy.state != EnemyState::Dead) {
-            // Just died
+            // Just died: hide the sprite and start the single respawn timer.
             enemy.state = EnemyState::Dead;
             enemy.stateTime = 0.0f;
-            enemy.scale = 0.0f; // invisible, no shadow
+            enemy.scale = 0.0f;  // CPU sprite hidden; write_tlas_instances.comp parks it far away
             enemy.vel = {0.0f, 0.0f};
-            std::cout << "[Enemy] enemy[" << e << "] dead -> respawn in " << respawnTime << "s\n";
+            enemy.collidingWithPlayer = false;
+            std::ostringstream line;
+            line << std::fixed << std::setprecision(1)
+                 << "[Enemy] enemy[" << e << "] dead -> respawn in " << respawnTime << "s";
+            std::cout << line.str() << "\n";
         }
     }
 }

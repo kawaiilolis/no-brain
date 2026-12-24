@@ -113,10 +113,12 @@ void setEnemyState(Entity& enemy, EnemyState next);
 
 // Advances stateTime/rotation and runs the movement/scale behaviour of enemy.state
 // WITHOUT doing FSM transitions. Used when the MLP owns the state decisions.
+// No-op while state == Dead: updateEnemyRespawn() is the only Dead timer owner.
 void updateEnemyBehavior(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt);
 
 // Full FSM update (fsmNextState + setEnemyState + behaviour). Kept as the pure-C++
 // fallback path (--fsm) and as the reference policy for MLP comparisons.
+// No-op while state == Dead.
 void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float dt);
 
 // Step 16: Bullet and combat functions
@@ -138,7 +140,9 @@ void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCo
 // Updates player invulnerability timer and visual pulse effect
 void updatePlayerInvuln(Entity& player, float dt);
 
-// Updates enemy dead/respawn logic
+// Updates enemy dead/respawn logic. hp <= 0 enters Dead (scale=0, sprite hidden);
+// this is the SOLE place that advances stateTime for Dead enemies, and the only
+// place that leaves Dead (back to Idle at home with full HP after respawnTime).
 void updateEnemyRespawn(Entity enemies[], uint32_t enemyCount, float dt, float respawnTime);
 
 // Updates player HP and handles invulnerability

@@ -4129,6 +4129,12 @@ private:
             if (enemy.kind != EntityKind::Enemy) {
                 continue;
             }
+            // Dead is not an MLP action (the 4 outputs are Idle/Patrol/Chase/
+            // Attack) and only updateEnemyRespawn() may revive an enemy, so a
+            // dead enemy ignores in-flight / future MLP rows until it respawns.
+            if (enemy.state == EnemyState::Dead) {
+                continue;
+            }
             const MlpDecision& decision = mlpReady_[e];
             const EnemyState previous = enemy.state;
             // Stale = the state changed while the job was in flight (e.g. a fallback).
@@ -5250,6 +5256,11 @@ private:
             Entity& entity = entities_[i];
 
             if (entity.kind == EntityKind::Enemy) {
+                // Dead enemies are owned by updateEnemyRespawn(): no behaviour,
+                // rotation, MLP/FSM transitions or stateTime updates here.
+                if (entity.state == EnemyState::Dead) {
+                    continue;
+                }
                 if (mlpEnabled_) {
                     updateEnemyBehavior(entity, player.pos, bounds, dt);
                 } else {
