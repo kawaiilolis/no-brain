@@ -2966,3 +2966,4 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `6d77bcf` | — | Mở rộng 21 | Step 17: sprite shaders (uvRect, uiFlags) + HUD text renderer (HP/TIME/YOU WIN/LOST/hint) |
 | `c22ecfe` | `step17-ui-text-clean` | Mở rộng 21 | Step 17: README docs + screenshots + validation results |
 | `765c880` | `step18-audio-clean` | Mở rộng 22 | Step 18: khung âm thanh miniaudio (chưa tổng hợp và chưa phát tiếng) |
+| `7606d83` | — | Mở rộng 22 | Step 18 (sửa): SFX tổng hợp thật bằng miniaudio, nối `audio_init`/`audio_shutdown` vào `initVulkan`/`cleanup`, `--no-audio` có tác dụng, các tiếng chỉ phát khi có sự kiện thật |
