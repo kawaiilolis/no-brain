@@ -16,22 +16,30 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     vec4 rtParams;  // offset 80: x = rt samples, y = reflections, z = disk radius, w = time
 } camera;
 
-// Per-sprite push constants (96 bytes): model matrix + state tint colour +
-// bindless texture index (the fragment shader samples textures[textureIndex]).
+// Per-sprite push constants (112 bytes): model matrix + state tint colour +
+// bindless texture index + UI flag + uvRect sub-rectangle of the texture.
+//   Normal sprites: uiFlags = 0, uvRect = (0, 0, 1, 1) -> fragTexCoord equals
+//   inTexCoord and gl_Position = camera.viewProj * world (unchanged Step 5-16
+//   behaviour).
+//   Step 17 font glyphs: uiFlags bit 0 = 1 -> pc.model already maps the unit
+//   quad into NDC clip space (camera bypassed) and fragTexCoord is remapped
+//   from [0,1] into the glyph's uvRect cell of the font atlas.
 layout(push_constant) uniform PushConstants {
     mat4 model;
     vec4 tint;
     int textureIndex;
-    int pad0;
+    int uiFlags;
     int pad1;
     int pad2;
+    vec4 uvRect;
 } pc;
 
 void main() {
     const vec4 world = pc.model * vec4(inPosition, 0.0, 1.0);
-    gl_Position = camera.viewProj * world;
+    const bool ui = (pc.uiFlags & 1) != 0;
+    gl_Position = ui ? world : camera.viewProj * world;
     fragColor = inColor;
-    fragTexCoord = inTexCoord;
+    fragTexCoord = mix(pc.uvRect.xy, pc.uvRect.zw, inTexCoord);
     fragLocalPos = inPosition;
     fragWorldPos = world.xy;
 }

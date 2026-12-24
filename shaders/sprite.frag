@@ -10,8 +10,9 @@ layout(location = 3) in vec2 fragWorldPos;
 layout(location = 0) out vec4 outColor;
 
 // Bindless textures: runtime-sized array of combined image samplers (descriptor
-// indexing). The descriptor set has MAX_TEXTURES = 8 slots and binds 4 of them;
-// the remaining slots stay unbound thanks to PARTIALLY_BOUND_BIT and are never
+// indexing). The descriptor set has MAX_TEXTURES = 8 slots and binds 5 of them
+// (player, enemy_idle, enemy_chase, obstacle, Step 17 font atlas); the
+// remaining slots stay unbound thanks to PARTIALLY_BOUND_BIT and are never
 // indexed by any draw.
 layout(set = 0, binding = 1) uniform sampler2D textures[];
 
@@ -25,15 +26,17 @@ layout(set = 0, binding = 0) uniform CameraUBO {
 
 layout(set = 0, binding = 3) uniform accelerationStructureEXT tlas;
 
-// Same 96-byte push constant block as the vertex shader:
-// model (64 B) + tint (16 B) + textureIndex (4 B) + 12 B padding.
+// Same 112-byte push constant block as the vertex shader:
+// model (64 B) + tint (16 B) + textureIndex (4 B) + uiFlags (4 B) + 8 B padding
+// + uvRect (16 B). uiFlags bit 0 marks unlit UI text (font atlas glyph).
 layout(push_constant) uniform PushConstants {
     mat4 model;
     vec4 tint;
     int textureIndex;
-    int pad0;
+    int uiFlags;
     int pad1;
     int pad2;
+    vec4 uvRect;
 } pc;
 
 // Fixed per-pixel hash (no temporal noise): rotates the shadow sample set.
@@ -81,6 +84,17 @@ void main() {
     // The index comes from the per-draw push constant; nonuniformEXT marks it as
     // non-uniform so the shader uses shaderSampledImageArrayNonUniformIndexing.
     vec4 texel = texture(textures[nonuniformEXT(pc.textureIndex)], fragTexCoord);
+
+    // Step 17: unlit UI text (font atlas glyphs). The vertex shader already
+    // mapped the quad into NDC and remapped fragTexCoord into the glyph's
+    // uvRect; here only the tint colour is applied - no state tint, no 2D
+    // lighting and no ray queries. Normal sprites (uiFlags == 0) fall through
+    // to the unchanged sprite shading path below.
+    if ((pc.uiFlags & 1) != 0) {
+        outColor = vec4(texel.rgb * pc.tint.rgb, texel.a * pc.tint.a);
+        return;
+    }
+
     vec3 base = texel.rgb * fragColor;
 
     // tint is white for the player/obstacle (identity) and a state colour for
