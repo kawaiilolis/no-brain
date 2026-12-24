@@ -2845,5 +2845,6 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `e594a60` | `step14-dynamic-rendering-sync2-clean` | Mở rộng 18 | Sync2 barrier fix for swapchain transition (VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT) |
 | `98b6e1e` | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation cho phản chiếu sàn (`--reflection-decimation`) |
 | `eca15fc` | `step16-gameplay-hp-bullets-clean` | Mở rộng 20 | Gameplay loop: HP, đạn, enemy chết/hồi sinh, thắng/thua |
+| `a2ec536` | `step16b-gameplay-fixed` | Mở rộng 20 | Step 16b: sửa bullet/HP/Dead/edge-trigger/blink/TLAS + test logic |
 
 
