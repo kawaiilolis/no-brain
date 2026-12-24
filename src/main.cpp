@@ -76,6 +76,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -963,18 +964,20 @@ uint32_t entityTextureIndex(const Entity& entity) {
     return kTextureObstacle;
 }
 
-Entity makePlayerEntity() {
+Entity makePlayerEntity(int hp = 3) {
     Entity entity;
     entity.kind = EntityKind::Player;
     entity.pos = {0.0f, 0.0f};
     entity.baseScale = kPlayerScale;
     entity.scale = kPlayerScale;
+    entity.hp = hp;
+    entity.maxHp = hp;
     return entity;
 }
 
 Entity makeEnemyEntity(Vec2 home, float baseScale, float rot, float rotSpeed,
                        float patrolRange, float patrolSpeed, float chaseSpeed,
-                       float idleDuration) {
+                       float idleDuration, int hp = 3) {
     Entity entity;
     entity.kind = EntityKind::Enemy;
     entity.pos = home;
@@ -992,6 +995,8 @@ Entity makeEnemyEntity(Vec2 home, float baseScale, float rot, float rotSpeed,
     entity.detectRadius = 1.00f;
     entity.attackRadius = 0.55f;
     entity.idleDuration = idleDuration;
+    entity.hp = hp;
+    entity.maxHp = hp;
     return entity;
 }
 
@@ -1074,13 +1079,8 @@ public:
           totalTlasInstanceCount_(kRtEntityInstanceCount + entityCount),
           tlasWriteWorkgroups_((totalTlasInstanceCount_ + kTlasWriteWorkgroupSize - 1) /
                                kTlasWriteWorkgroupSize),
-          maxFrames_(maxFrames),
-          mlpEnabled_(mlpEnabled),
-          forceLegacyParticles_(forceLegacyParticles),
-          noVsync_(noVsync),
-          tlasRebuild_(tlasRebuild),
-          useDescriptorBuffer_(useDescriptorBuffer),
-          // Step 16: gameplay parameters
+          // Step 16: gameplay parameters (declared before entities_ so the
+          // entity factories seed HP from --player-hp / --enemy-hp)
           playerHp_(playerHp),
           enemyHp_(enemyHp),
           invulnTime_(invulnTime),
@@ -1091,7 +1091,13 @@ public:
           surviveTime_(surviveTime),
           fireCooldownTimer_(0.0f),
           gameTime_(0.0f),
-          gameState_(game::GameState::Playing) {}
+          gameState_(game::GameState::Playing),
+          maxFrames_(maxFrames),
+          mlpEnabled_(mlpEnabled),
+          forceLegacyParticles_(forceLegacyParticles),
+          noVsync_(noVsync),
+          tlasRebuild_(tlasRebuild),
+          useDescriptorBuffer_(useDescriptorBuffer) {}
 
     void run() {
         try {
@@ -5244,12 +5250,6 @@ private:
             Entity& entity = entities_[i];
 
             if (entity.kind == EntityKind::Enemy) {
-                // Initialize HP on first frame if not set
-                if (entity.maxHp == 0) {
-                    entity.maxHp = enemyHp_;
-                    entity.hp = enemyHp_;
-                }
-
                 if (mlpEnabled_) {
                     updateEnemyBehavior(entity, player.pos, bounds, dt);
                 } else {
@@ -5419,6 +5419,47 @@ private:
             }
         };
 
+        // Step 16: bullets. Drawn by worker 1 only, after its sprite range and
+        // the particle draw, so every active bullet is drawn exactly once and
+        // lands on top of the additive particles. The sprite pipeline, layout,
+        // vertex/index buffers and descriptor set must be rebound here because
+        // worker 1's previous draw was particlePipeline_ (mesh/instanced).
+        // (Previously this loop lived outside the worker branch: both workers
+        // executed it, and worker 1 pushed sprite constants into the particle
+        // pipeline layout -> VUID-vkCmdDrawIndexed-stage-06481.)
+        auto drawBullets = [&]() {
+            uint32_t activeCount = 0;
+            for (uint32_t b = 0; b < kMaxBullets; ++b) {
+                if (bullets_[b].active) ++activeCount;
+            }
+            if (activeCount == 0) {
+                return;
+            }
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              graphicsPipeline_);
+            const VkDeviceSize offsets[] = {0};
+            vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer_, offsets);
+            vkCmdBindIndexBuffer(commandBuffer, indexBuffer_, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    pipelineLayout_, 0, 1, &descriptorSets_[frameIndex],
+                                    0, nullptr);
+            for (uint32_t b = 0; b < kMaxBullets; ++b) {
+                const game::Bullet& bullet = bullets_[b];
+                if (!bullet.active) continue;
+                PushConstants push{};
+                push.model = bulletModelMatrix(bullet);
+                push.tint = {1.0f, 1.0f, 0.2f, 1.0f};  // bright yellow
+                push.textureIndex = 0;                  // player.png texture slot
+                vkCmdPushConstants(commandBuffer, pipelineLayout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0, sizeof(push), &push);
+                vkCmdDrawIndexed(commandBuffer,
+                                 static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
+            }
+            bulletDrawsByWorker_[workerIndex].fetch_add(activeCount,
+                                                        std::memory_order_relaxed);
+        };
+
         if (workerIndex == 0) {
             // Ray-traced floor: one full-screen triangle, 1 shadow ray / pixel toward
             // the orbiting light (background.frag, set 0 binding 3 = this slot's TLAS).
@@ -5480,23 +5521,9 @@ private:
             } else {
                 vkCmdDraw(commandBuffer, 4, particleCount_, 0, 0);
             }
-        }
 
-        // Step 16: Render bullets (uses the same sprite pipeline)
-        for (uint32_t b = 0; b < kMaxBullets; ++b) {
-            const game::Bullet& bullet = bullets_[b];
-            if (!bullet.active) continue;
-            
-            PushConstants push{};
-            push.model = bulletModelMatrix(bullet);
-            // Bullet tint: bright yellow
-            push.tint = {1.0f, 1.0f, 0.2f, 1.0f};
-            // Use texture slot 0 (player texture) with yellow tint
-            push.textureIndex = 0;
-            vkCmdPushConstants(commandBuffer, pipelineLayout_,
-                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(push), &push);
-            vkCmdDrawIndexed(commandBuffer, 6, 1, 0, 0, 0);
+            // Step 16: bullets (single draw path: worker 1 only, sprite pipeline rebound).
+            drawBullets();
         }
 
         check(vkEndCommandBuffer(commandBuffer), "vkEndCommandBuffer(secondary)");
@@ -6110,6 +6137,18 @@ private:
                           << ", idle=" << entity.idleDuration << "s\n";
             }
         }
+        std::cout << "[Step 16] HP init: player=" << entities_[0].hp << "/" << entities_[0].maxHp
+                  << " (--player-hp " << playerHp_ << "), enemies:";
+        for (size_t i = 1; i < entities_.size(); ++i) {
+            if (entities_[i].kind == EntityKind::Enemy) {
+                std::cout << " enemy[" << i << "]=" << entities_[i].hp << "/"
+                          << entities_[i].maxHp;
+            }
+        }
+        std::cout << " (--enemy-hp " << enemyHp_ << "); invuln=" << invulnTime_
+                  << "s, respawn=" << respawnTime_ << "s, fireCooldown=" << fireCooldown_
+                  << "s, bulletSpeed=" << bulletSpeed_ << " units/s, bulletLife=" << bulletLife_
+                  << "s, survive=" << surviveTime_ << "s\n";
         std::cout << "  textures (bindless slots): [0] player.png=player, "
                      "[1] enemy_idle.png=Idle/Patrol, [2] enemy_chase.png=Chase/Attack, "
                      "[3] obstacle.png=object\n";
@@ -6315,6 +6354,17 @@ private:
                          "secondaries executed by the primary and submitted once per frame on "
                          "the graphics queue.\n"
                       << std::defaultfloat << std::setprecision(6);
+        }
+
+        {
+            const uint64_t draws0 =
+                bulletDrawsByWorker_[0].load(std::memory_order_relaxed);
+            const uint64_t draws1 =
+                bulletDrawsByWorker_[1].load(std::memory_order_relaxed);
+            std::cout << "Bullet draw summary: " << (draws0 + draws1)
+                      << " bullet draws over " << framesSubmitted_ << " frames (worker 0: "
+                      << draws0 << ", worker 1: " << draws1
+                      << "; single draw path in worker 1 after particles).\n";
         }
 
         if (!mlpEnabled_) {
@@ -7023,26 +7073,6 @@ private:
 
     Camera camera_;
 
-    // entities_[0] = player (WASD/arrows).
-    // entities_[1..4] = FSM enemies (home, scale, rot, rotSpeed, patrolRange,
-    //                   patrolSpeed, chaseSpeed, idleDuration).
-    // entities_[5] = static spinning object.
-    std::array<Entity, 6> entities_ = {{
-        makePlayerEntity(),
-        makeEnemyEntity({-1.15f, 0.50f}, 0.46f, 0.25f, 0.50f, 0.20f, 0.22f, 0.58f, 0.9f),
-        makeEnemyEntity({1.10f, 0.52f}, 0.38f, -0.35f, -0.70f, 0.18f, 0.26f, 0.64f, 1.2f),
-        makeEnemyEntity({-1.12f, -0.52f}, 0.52f, 0.55f, 0.35f, 0.20f, 0.20f, 0.56f, 1.5f),
-        makeEnemyEntity({1.15f, -0.48f}, 0.34f, -0.20f, -0.55f, 0.20f, 0.28f, 0.66f, 1.8f),
-        makeObjectEntity({0.0f, 0.68f}, 0.40f, 0.10f, 0.20f),
-    }};
-
-    int maxFrames_ = 0;
-    bool mlpEnabled_ = true;  // false with --fsm: pure C++ FSM path (no MLP dispatches)
-    bool forceLegacyParticles_ = false;  // true with --legacy-particles: skip mesh pipeline
-    bool noVsync_ = false;        // --no-vsync: use MAILBOX/IMMEDIATE present mode
-    bool tlasRebuild_ = false;    // --tlas-rebuild: force full rebuild every frame
-    bool useDescriptorBuffer_ = false;  // --descriptor-buffer: experimental VK_EXT_descriptor_buffer
-
     // Step 16: gameplay parameters
     int playerHp_ = 3;
     int enemyHp_ = 3;
@@ -7061,6 +7091,29 @@ private:
     // Step 16: bullet pool
     static constexpr uint32_t kMaxBullets = 32;
     std::array<game::Bullet, kMaxBullets> bullets_{};
+    // Step 16: proof that bullets are drawn once (worker 1 only, after particles).
+    std::array<std::atomic<uint64_t>, kRecordingWorkerCount> bulletDrawsByWorker_{};
+
+    // entities_[0] = player (WASD/arrows).
+    // entities_[1..4] = FSM enemies (home, scale, rot, rotSpeed, patrolRange,
+    //                   patrolSpeed, chaseSpeed, idleDuration).
+    // entities_[5] = static spinning object.
+    std::array<Entity, 6> entities_ = {{
+        makePlayerEntity(playerHp_),
+        makeEnemyEntity({-1.15f, 0.50f}, 0.46f, 0.25f, 0.50f, 0.20f, 0.22f, 0.58f, 0.9f, enemyHp_),
+        makeEnemyEntity({1.10f, 0.52f}, 0.38f, -0.35f, -0.70f, 0.18f, 0.26f, 0.64f, 1.2f, enemyHp_),
+        makeEnemyEntity({-1.12f, -0.52f}, 0.52f, 0.55f, 0.35f, 0.20f, 0.20f, 0.56f, 1.5f, enemyHp_),
+        makeEnemyEntity({1.15f, -0.48f}, 0.34f, -0.20f, -0.55f, 0.20f, 0.28f, 0.66f, 1.8f, enemyHp_),
+        makeObjectEntity({0.0f, 0.68f}, 0.40f, 0.10f, 0.20f),
+    }};
+
+    int maxFrames_ = 0;
+    bool mlpEnabled_ = true;  // false with --fsm: pure C++ FSM path (no MLP dispatches)
+    bool forceLegacyParticles_ = false;  // true with --legacy-particles: skip mesh pipeline
+    bool noVsync_ = false;        // --no-vsync: use MAILBOX/IMMEDIATE present mode
+    bool tlasRebuild_ = false;    // --tlas-rebuild: force full rebuild every frame
+    bool useDescriptorBuffer_ = false;  // --descriptor-buffer: experimental VK_EXT_descriptor_buffer
+
     TlasUpdateMode tlasMode_ = kDefaultTlasMode;  // TLAS update mode chosen this frame
     uint32_t lastTlasInstanceCount_ = 0;          // previous frame's TLAS instance count
     TlasUpdateMode lastLoggedTlasMode_ = TlasUpdateMode::Update;

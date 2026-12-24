@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <iostream>
 #include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
 
 namespace game {
 
@@ -234,6 +236,12 @@ bool tryFireBullet(Bullet bullets[], uint32_t count, const Entity& player, float
             bullets[i].vel = {player.lastInputDir.x * speed, player.lastInputDir.y * speed};
             bullets[i].life = life;
             bullets[i].active = true;
+            std::ostringstream line;
+            line << std::fixed << std::setprecision(2)
+                 << "[Bullet] fired slot " << i << ": pos=(" << bullets[i].pos.x << ", "
+                 << bullets[i].pos.y << ") vel=(" << bullets[i].vel.x << ", "
+                 << bullets[i].vel.y << ") life=" << bullets[i].life << "s";
+            std::cout << line.str() << "\n";
             return true;
         }
     }
@@ -257,6 +265,8 @@ uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity 
                 enemy.hp -= 1;
                 b.active = false;
                 despawned++;
+                std::cout << "[Bullet] hit enemy[" << e << "] -> HP " << enemy.hp << "/"
+                          << enemy.maxHp << "\n";
                 break; // bullet can only hit one enemy
             }
         }
