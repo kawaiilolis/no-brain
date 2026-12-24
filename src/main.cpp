@@ -941,12 +941,6 @@ Vec4 enemyStateTint(EnemyState state) {
     return {1.0f, 1.0f, 1.0f, 1.0f};
 }
 
-Vec4 entityTint(const Entity& entity) {
-    return entity.kind == EntityKind::Enemy
-        ? enemyStateTint(entity.state)
-        : Vec4{1.0f, 1.0f, 1.0f, 1.0f};
-}
-
 // Fixed bindless texture slot per entity: the player keeps player.png, the object
 // keeps obstacle.png, and an enemy switches between enemy_idle.png and
 // enemy_chase.png depending on its FSM state.
@@ -5243,9 +5237,6 @@ private:
             fireCooldownTimer_ = std::max(0.0f, fireCooldownTimer_ - dt);
         }
 
-        // Step 16: Update bullets
-        game::updateBullets(bullets_.data(), kMaxBullets, bounds, dt);
-
         // Enemy MLP (step 7): if a GPU batch arrived since the last frame, apply
         // its argmax states now (with FSM fallback for invalid/uncertain rows).
         // Between ~10 Hz decisions enemies keep executing the behaviour of
@@ -5282,7 +5273,9 @@ private:
             }
         }
 
-        // Step 16: Update bullets and process collisions
+        // Step 16: Update bullets ONCE per frame (the duplicate call at the top of
+        // updateGame was removed: it doubled speed/halved lifetime), then resolve
+        // bullet -> enemy collisions.
         game::updateBullets(bullets_.data(), kMaxBullets, bounds, dt);
         game::processBulletCollisions(bullets_.data(), kMaxBullets, entities_.data(), entities_.size());
 
@@ -5335,6 +5328,23 @@ private:
         ubo.reflParams = {static_cast<float>(reflectionDecimation_), 0.0f, 0.0f, 0.0f};
         std::memcpy(uniformBuffersMapped_[frameIndex], &ubo, sizeof(ubo));
     }
+
+    // Step 16: per-sprite tint (multiplied with the texture in the fragment
+    // shader). Enemies use their FSM colour; the player blinks at 8 Hz while
+    // invulnerable: light red on the positive half of sin(2*pi*8*t), normal
+    // (white) otherwise. Blinking stops once the game is Won/Lost (frozen).
+    Vec4 entityTint(const Entity& entity) const {
+        if (entity.kind == EntityKind::Player && entity.invulnTimer > 0.0f &&
+            gameState_ == game::GameState::Playing) {
+            if (std::sin(2.0f * kPi * 8.0f * simulationTime_) > 0.0f) {
+                return {1.0f, 0.40f, 0.40f, 1.0f};
+            }
+            return {1.0f, 1.0f, 1.0f, 1.0f};
+        }
+        return entity.kind == EntityKind::Enemy
+            ? enemyStateTint(entity.state)
+            : Vec4{1.0f, 1.0f, 1.0f, 1.0f};
+    }
 
     // Per-sprite model matrix: translate * rotate around Z * scale.
     static Mat4 entityModelMatrix(const Entity& entity) {

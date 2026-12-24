@@ -246,6 +246,7 @@ void updateBullets(Bullet bullets[], uint32_t count, const ViewBounds& bounds, f
 }
 
 bool tryFireBullet(Bullet bullets[], uint32_t count, const Entity& player, float cooldown, float speed, float life) {
+    (void)cooldown;  // cooldown is enforced by the caller's fireCooldownTimer_ (main.cpp)
     // Find inactive bullet slot
     for (uint32_t i = 0; i < count; ++i) {
         if (!bullets[i].active) {
@@ -292,27 +293,47 @@ uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity 
 }
 
 void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt, float invulnTime) {
-    if (player.invulnTimer > 0.0f) return; // invulnerable
+    (void)dt;  // hit timing is governed by player.invulnTimer, updated by updatePlayerInvuln()
 
     AABB playerBox = makeAABB(player.pos, player.baseScale);
+    bool hitThisFrame = false;
     for (uint32_t e = 0; e < enemyCount; ++e) {
         Entity& enemy = enemies[e];
-        if (enemy.kind != EntityKind::Enemy || enemy.state != EnemyState::Attack) continue;
+        if (enemy.kind != EntityKind::Enemy) {
+            continue;
+        }
+        if (enemy.state != EnemyState::Attack) {
+            // Idle/Patrol/Chase/Dead are not attacking: re-arm the contact latch.
+            enemy.collidingWithPlayer = false;
+            continue;
+        }
 
         AABB enemyBox = makeAABB(enemy.pos, enemy.baseScale);
-        if (overlaps(playerBox, enemyBox)) {
-            // Damage!
-            player.hp -= 1;
-            player.invulnTimer = invulnTime; // configurable via --invuln-time
-            // Flash effect handled by updatePlayerInvuln
-            break; // Only one hit per frame
+        const bool overlapping = overlaps(playerBox, enemyBox);
+        // Edge-trigger: only a non-overlap -> overlap transition can hurt the
+        // player. collidingWithPlayer latches the current contact, so standing
+        // inside an Attack enemy does not damage again until contact is broken.
+        const bool risingEdge = overlapping && !enemy.collidingWithPlayer;
+        enemy.collidingWithPlayer = overlapping;
+        if (!risingEdge || hitThisFrame || player.invulnTimer > 0.0f) {
+            continue;
         }
+
+        // Damage! (1 HP per contact edge, then invulnerable for invulnTime)
+        player.hp = std::max(0, player.hp - 1);
+        player.invulnTimer = invulnTime;  // configurable via --invuln-time
+        hitThisFrame = true;
+        std::ostringstream line;
+        line << std::fixed << std::setprecision(2)
+             << "[Combat] player hit by enemy[" << e << "] -> HP " << player.hp << "/"
+             << player.maxHp << ", invuln=" << invulnTime << "s (overlap edge)";
+        std::cout << line.str() << "\n";
     }
 }
 
 void updatePlayerInvuln(Entity& player, float dt) {
     if (player.invulnTimer > 0.0f) {
-        player.invulnTimer -= dt;
+        player.invulnTimer = std::max(0.0f, player.invulnTimer - dt);
     }
 }
 
@@ -367,13 +388,14 @@ GameState checkWinLose(const Entity& player, float surviveTime, float gameTime) 
 }
 
 Entity makeBulletEntity(const Bullet& bullet) {
-    // We don't use Bullet struct in rendering, but we can create an Entity from it
-    // This is just a placeholder - actual bullet rendering uses the bullets array directly
+    // Sprite-side view of a bullet (bullets are rendered directly from the pool,
+    // not through entities_, so this helper is unused by main.cpp).
     Entity e;
-    e.kind = EntityKind::Object; // treated as object for rendering
-    e.pos = {0, 0}; // will be set from bullet data
-    e.baseScale = 0.15f; // small bullet
-    e.scale = 0.12f;
+    e.kind = EntityKind::Object;
+    e.pos = bullet.pos;
+    e.vel = bullet.vel;
+    e.baseScale = bullet.baseScale;  // AABB half-size used by processBulletCollisions
+    e.scale = 0.12f;                 // visual scale used by bulletModelMatrix()
     return e;
 }
 

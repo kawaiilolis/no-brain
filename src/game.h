@@ -124,7 +124,8 @@ void updateEnemy(Entity& enemy, Vec2 playerPos, const ViewBounds& bounds, float 
 // Step 16: Bullet and combat functions
 constexpr uint32_t kMaxBullets = 32;  // fixed bullet pool
 
-// Updates all active bullets, handles lifetime and bounds
+// Updates all active bullets once per frame: moves by vel*dt, decrements life,
+// despawns when life <= 0 or outside ViewBounds. Call exactly once per frame.
 void updateBullets(Bullet bullets[], uint32_t count, const ViewBounds& bounds, float dt);
 
 // Fires a bullet from the player if cooldown allows
@@ -134,10 +135,15 @@ bool tryFireBullet(Bullet bullets[], uint32_t count, const Entity& player, float
 // Returns number of bullets despawned this frame
 uint32_t processBulletCollisions(Bullet bullets[], uint32_t bulletCount, Entity enemies[], uint32_t enemyCount);
 
-// Handles enemy-player collision damage (only when enemy is in Attack state)
+// Handles enemy-player collision damage. Only an Attack-state enemy that is
+// overlapping the player AND was not overlapping on the previous sample
+// (collidingWithPlayer rising edge) can deal 1 HP; player.invulnTimer > 0 blocks
+// the hit. On a hit, invulnTimer is set to invulnTime. At most 1 hit per frame.
+// (dt is unused; kept in the signature for call-site symmetry.)
 void processEnemyPlayerDamage(Entity& player, Entity enemies[], uint32_t enemyCount, float dt, float invulnTime);
 
-// Updates player invulnerability timer and visual pulse effect
+// Decrements player.invulnTimer by dt, clamped at 0. The renderer blinks the
+// player sprite at 8 Hz while invulnTimer > 0.
 void updatePlayerInvuln(Entity& player, float dt);
 
 // Updates enemy dead/respawn logic. hp <= 0 enters Dead (scale=0, sprite hidden);
