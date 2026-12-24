@@ -23,8 +23,8 @@ GPU ghi**, **TLAS incremental update + timeline semaphore + pipeline cache + mem
 **RT LOD / decimation cho mass entities**, **block sub-allocator + `VK_EXT_memory_budget` + phát
 hiện lệch tải worker**, **dynamic rendering + synchronization2** (Vulkan 1.3), **reflection
 decimation** cho phản chiếu sàn, **vòng chơi gameplay** (HP, đạn, thắng/thua), **HUD chữ bằng
-bitmap font atlas** (Step 17) và **khung âm thanh miniaudio** (Step 18 — mới ở mức API, chưa phát
-tiếng). Tài liệu chia làm hai phần: **Hướng dẫn sử dụng** (môi trường, build/chạy, cờ dòng lệnh) và **Nhật ký phát triển**
+bitmap font atlas** (Step 17) và **âm thanh SFX tổng hợp bằng miniaudio** (Step 18). Tài liệu chia
+làm hai phần: **Hướng dẫn sử dụng** (môi trường, build/chạy, cờ dòng lệnh) và **Nhật ký phát triển**
 (từng bước triển khai, phần mở rộng, chi tiết kỹ thuật và hiệu năng).
 
 Trên máy này toolchain dùng **MSYS2 UCRT64** (không cần quyền admin) vì máy chưa cài
@@ -100,7 +100,7 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 | Hiệu năng | Compute dispatch particle ~0.003–0.004 ms/frame (GPU timestamp), MLP inference ~0.010 ms/batch 4 enemy (10 batch/s), 1280×720 ~120–121 FPS kể cả ray query + mesh shader + ghi đa luồng (120 frame: 0.990 s = 121.2 FPS; A/B 600 frame: mesh 5.002 s = 120.0 FPS vs legacy 4.996 s = 120.1 FPS; 3000 frame visual test: particle avg 0.004 ms, MLP avg 0.0094 ms, 25.078 s = 119.6 FPS); cửa sổ ghi song song trung bình ~0.33 ms/frame (gồm cả phần main thread record compute + TLAS) |
 | Điều khiển | `WASD` / phím mũi tên di chuyển player, `Space` bắn đạn, `Esc` thoát; tốc độ tính theo `dt` (giây) |
 | UI text | Step 17 (Mở rộng 21): HUD bằng bitmap font atlas (`textures/font_atlas.png`, bindless slot 4, push constant 112 byte) — `HP`, `TIME`, `YOU WIN` / `YOU LOSE`, dòng gợi ý phím |
-| Âm thanh | Step 18 (Mở rộng 22): miniaudio đã tích hợp cùng API và 6 điểm gọi trong `main.cpp`, nhưng `audio_play()` vẫn là stub và `audio_init()` chưa được gọi ở đâu → **hiện chưa phát ra tiếng** |
+| Âm thanh | Step 18 (Mở rộng 22): miniaudio + SFX tổng hợp bằng code, `ma_device` 44100 Hz stereo, pool 8 voice one-shot; `audio_init()`/`audio_shutdown()` nối vào `initVulkan()`/`cleanup()`; các tiếng chỉ phát khi có sự kiện thật (đạn trúng, enemy chết/hồi sinh, player trúng đòn, thắng/thua); tắt bằng `--no-audio` |
 
 ### Cấu trúc
 
@@ -150,8 +150,8 @@ vulkan_and_game/
     ├── main.cpp            # toàn bộ 10 bước + 22 phần mở rộng (Vulkan + game loop + compute particles + ray tracing + MLP compute + mesh/task shader + ghi command buffer đa luồng)
     ├── game.h              # kiểu dữ liệu game, AABB, FSM (C++ thuần, không include Vulkan/GLFW)
     ├── game.cpp            # makeAABB/overlaps/distance, keepInsideView, fsmNextState/setEnemyState/updateEnemyBehavior/updateEnemy (FSM)
-    ├── audio.h             # Step 18: API âm thanh (audio_init / audio_play / audio_shutdown)
-    ├── audio.cpp           # Step 18: MINIAUDIO_IMPLEMENTATION + bảng tần số SFX (chưa tổng hợp âm thanh)
+    ├── audio.h             # Step 18: API âm thanh (audio_init / audio_play / audio_shutdown) + pool voice
+    ├── audio.cpp           # Step 18: MINIAUDIO_IMPLEMENTATION + tổng hợp SFX (sine/square/triangle, glide, envelope)
     ├── stb_image_impl.cpp  # STB_IMAGE_IMPLEMENTATION
     └── sub_allocator.h     # Step 13a: block sub-allocator device-local (256MB) + leak check
 ```
@@ -293,7 +293,7 @@ cmake --build build
 | `--bullet-speed V` | 0.5..20 unit/s | 4 | Tốc độ đạn |
 | `--bullet-life S` | 0.1..10 s | 2 | Tuổi thọ đạn |
 | `--survive-time S` | 1..300 s | 60 | Sống sót đủ lâu để thắng |
-| `--no-audio` | — | tắt | (Step 18) Định tắt âm thanh; **hiện chưa có tác dụng** vì `audio_play()` là stub và cờ chưa được nối vào `g_no_audio` (xem Mở rộng 22) |
+| `--no-audio` | — | tắt | (Step 18) Tắt hoàn toàn âm thanh: không mở thiết bị audio, `audio_play()` trở thành no-op |
 | `--help`, `-h` | — | — | In các tuỳ chọn |
 
 ---
@@ -2851,26 +2851,37 @@ Tổng:   112 byte
 
 ### Mở rộng 22 — Step 18: âm thanh bằng miniaudio
 
-> **Trạng thái: mới ở mức khung — hiện chưa phát ra tiếng.** miniaudio đã được tích hợp, API và các
-> điểm gọi đã dựng sẵn, nhưng phần tổng hợp âm thanh chưa được viết. Các ý dưới đây mô tả đúng hiện
-> trạng code.
+Bước này thêm hiệu ứng âm thanh (SFX) phát theo sự kiện trong game. Âm thanh được
+**tổng hợp bằng code** (sine / square / triangle, glide tần số và envelope giảm dần) nên dự án
+không phụ thuộc file `.wav` nào; thư viện duy nhất là **miniaudio**
+(`third_party/miniaudio.h`, single-header, public domain / MIT0).
 
-- **Thư viện**: `third_party/miniaudio.h` (single-header, public domain / MIT0). `CMakeLists.txt`
-  thêm `src/audio.cpp` vào target và trỏ include tới `third_party/`.
-- **API** (`src/audio.h`, `src/audio.cpp`): `audio_init()` tạo `ma_engine` 44100 Hz / 2 kênh;
-  `audio_shutdown()` gọi `ma_engine_uninit()`; `audio_play(engine, snd_type)` với
-  `0 = fire`, `1 = hit_enemy`, `2 = enemy_death`, `3 = enemy_respawn`, `4 = player_hit`,
-  `5 = win`, `6 = lose`.
-- **Điểm gọi trong `src/main.cpp`**: bắn đạn (0), đạn trúng enemy (1), enemy hồi sinh (3),
-  player trúng đòn (4), thắng (5), thua (6). Loại `2 = enemy_death` chưa được gọi ở đâu.
-- **Việc còn lại để có tiếng thật**:
-  1. `audio_init()` và `audio_shutdown()` chưa được gọi ở bất kỳ đâu, nên engine không khởi tạo.
-  2. `audio_play()` mới dừng ở bảng `s_freqs` / `s_durations` rồi return; chưa tổng hợp buffer PCM
-     và chưa tạo `ma_sound` để phát.
-  3. Cờ `--no-audio` gán vào biến cục bộ `noAudio` chưa dùng tới và chưa gán cho `g_no_audio`,
-     nên compiler báo `variable 'noAudio' set but not used`.
-- **Kiểm tra**: `build.bat` vẫn build được (chỉ còn warning `noAudio` nêu trên); chạy `run.bat`
-  thì chưa có âm thanh.
+- **Thiết bị âm thanh**: `audio_init()` mở một `ma_device` playback 44100 Hz / 2 kênh ở cuối
+  `initVulkan()` (sau khi Vulkan device đã sẵn sàng); `audio_shutdown()` dừng và huỷ thiết bị
+  trong `cleanup()` trước khi `vkDestroyDevice()`. Nếu mở thiết bị thất bại chương trình vẫn
+  chạy bình thường, chỉ là không có tiếng.
+- **Tổng hợp âm thanh**: callback `audio_data_callback()` chạy trên luồng âm thanh của miniaudio
+  và mix tối đa `AUDIO_MAX_VOICES = 8` voice one-shot mỗi lần được gọi. Mỗi voice có cặp tần số
+  đầu/cuối (glide), độ dài, mức âm lượng và loại sóng; envelope gồm attack 5 ms chống tiếng
+  "cạch" và decay theo hàm mũ.
+- **Bảng SFX** (`kSfx[7]` trong `src/audio.cpp`): `0 = fire`, `1 = hit_enemy`, `2 = enemy_death`,
+  `3 = enemy_respawn`, `4 = player_hit`, `5 = win`, `6 = lose`. Các tần số và độ dài giữ nguyên
+  theo bản Step 18 dựng sẵn, thêm đuôi tần số và loại sóng để mỗi sự kiện nghe khác nhau.
+- **An toàn luồng**: `audio_play()` chỉ chạy trên luồng game — nó ghi tham số rồi
+  `active.store(true, release)`, còn luồng âm thanh `active.load(acquire)` rồi mới đọc. Voice chỉ
+  bị chiếm khi đang rảnh (không giựt voice đang phát), nên không có ghi đè dữ liệu.
+- **Chỉ phát khi có sự kiện thật**: trước đây `audio_play()` được gọi **mỗi frame** cho
+  `hit_enemy`, `enemy_respawn` và `player_hit`. Nay số đạn trúng lấy từ giá trị trả về của
+  `processBulletCollisions()`; tử sinh và hồi sinh của enemy phát hiện bằng so sánh HP cùng trạng
+  thái `Dead` trước/sau `updateEnemyRespawn()`; `player_hit` so sánh HP của player trước/sau
+  `processEnemyPlayerDamage()`. Loại `2 = enemy_death` trước đây chưa được gọi ở đâu, nay đã nối
+  vào. Riêng `win`/`lose` vốn chỉ chạy một lần vì `updateGame()` return sớm khi game đã kết thúc.
+- **Tắt âm thanh**: `--no-audio` được nối vào `g_no_audio` trước khi engine được tạo; khi đó
+  `audio_init()` bỏ qua việc mở thiết bị và in `Audio: disabled (--no-audio)`.
+- **Kiểm chứng**: build sạch (hết warning `noAudio`); `run.bat --frames 120 --no-vsync` in
+  `Audio: miniaudio playback device started (44100 Hz, stereo, 8 voices)` và không có validation
+  error; `--no-audio` in đúng dòng "disabled"; chạy tới màn hình WON không lỗi; bộ test logic
+  vẫn 82/82.
 
 ---
 

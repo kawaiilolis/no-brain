@@ -1227,6 +1227,9 @@ private:
         createCommandBuffers();
         createRecordingWorkers();  // per-worker command pools + secondary command buffers + threads
         createSyncObjects();
+
+        // Step 18: bring the audio engine up once the Vulkan device is ready.
+        audio_init(&audioEngineMember_);
     }
 
     // Step 2: instance + list instance layers.
@@ -5340,16 +5343,60 @@ private:
         // updateGame was removed: it doubled speed/halved lifetime), then resolve
         // bullet -> enemy collisions.
         game::updateBullets(bullets_.data(), kMaxBullets, bounds, dt);
-        game::processBulletCollisions(bullets_.data(), kMaxBullets, entities_.data(), entities_.size());
-        audio_play(&audioEngineMember_, 1 /* hit_enemy */);
+        const uint32_t bulletHits =
+            game::processBulletCollisions(bullets_.data(), kMaxBullets, entities_.data(), entities_.size());
+        // Step 18: only play when a bullet actually connected.
+        if (bulletHits > 0) {
+            audio_play(&audioEngineMember_, 1 /* hit_enemy */);
+        }
 
-        // Step 16: Process enemy respawn
+        // Step 16: Process enemy respawn. Step 18: snapshot enemy HP/state first so
+        // the death and respawn sounds fire on the real transition instead of every
+        // frame.
+        int hpBefore[16];
+        bool deadBefore[16];
+        int snapshotCount = 0;
+        for (const Entity& entity : entities_) {
+            if (entity.kind == EntityKind::Enemy && snapshotCount < 16) {
+                hpBefore[snapshotCount] = entity.hp;
+                deadBefore[snapshotCount] = entity.state == EnemyState::Dead;
+                ++snapshotCount;
+            }
+        }
+
         game::updateEnemyRespawn(entities_.data(), entities_.size(), dt, respawnTime_);
-        audio_play(&audioEngineMember_, 3 /* enemy_respawn */);
+
+        {
+            int index = 0;
+            bool enemyDied = false;
+            bool enemyRespawned = false;
+            for (const Entity& entity : entities_) {
+                if (entity.kind != EntityKind::Enemy || index >= snapshotCount) {
+                    break;
+                }
+                if (hpBefore[index] > 0 && entity.hp <= 0) {
+                    enemyDied = true;
+                }
+                if (deadBefore[index] && entity.state != EnemyState::Dead) {
+                    enemyRespawned = true;
+                }
+                ++index;
+            }
+            if (enemyDied) {
+                audio_play(&audioEngineMember_, 2 /* enemy_death */);
+            }
+            if (enemyRespawned) {
+                audio_play(&audioEngineMember_, 3 /* enemy_respawn */);
+            }
+        }
 
         // Step 16: Process enemy-player damage (only Attack state enemies)
+        const int playerHpBefore = entities_[0].hp;
         game::processEnemyPlayerDamage(entities_[0], entities_.data(), entities_.size(), dt, invulnTime_);
-        audio_play(&audioEngineMember_, 4 /* player_hit */);
+        // Step 18: only play when the player actually lost HP.
+        if (entities_[0].hp != playerHpBefore) {
+            audio_play(&audioEngineMember_, 4 /* player_hit */);
+        }
 
         // Step 16: Check win/lose conditions
         gameState_ = game::checkWinLose(entities_[0], surviveTime_, gameTime_);
@@ -7181,6 +7228,9 @@ private:
                 logMemoryBudgetStatic(physicalDevice_);
             }
 
+            // Step 18: tear the audio device down before the Vulkan device.
+            audio_shutdown(&audioEngineMember_);
+
             vkDestroyDevice(device_, nullptr);
             device_ = VK_NULL_HANDLE;
         }
@@ -7759,6 +7809,9 @@ int main(int argc, char** argv) {
               << ", rt-entity-lod=" << rtEntityLod
               << ", rt-lod-threshold=" << rtLodThreshold
               << ", rt-decimation=" << rtDecimation << ")\n";
+
+    // Step 18: honour --no-audio before the audio engine is created.
+    g_no_audio = noAudio;
 
     try {
         VulkanApp app(maxFrames, mlpEnabled, forceLegacyParticles, noVsync, tlasRebuild,
