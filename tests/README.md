@@ -26,10 +26,10 @@ and the MLP/Dead skip in `applyMlpDecisions` (also in `main.cpp`).
 
 ## Build and run (standalone, MSYS2 UCRT64 g++)
 
-From the repository root:
+From the repository root (set `%MSYS2_ROOT%` to your MSYS2 install directory):
 
 ```powershell
-%MSYS2_ROOT%\ucrt64\bin\g++.exe -std=c++20 -Wall -Wextra -Isrc tests/game_logic_test.cpp src/game.cpp -o build/game_logic_test.exe
+& "$env:MSYS2_ROOT\ucrt64\bin\g++.exe" -std=c++20 -Wall -Wextra -Isrc tests/game_logic_test.cpp src/game.cpp -o build/game_logic_test.exe
 .\build\game_logic_test.exe
 ```
 
@@ -41,7 +41,7 @@ Exit code `0` = all checks passed; the last line prints `==== N/N checks passed,
 unchanged (no extra compilation, no extra warnings):
 
 ```powershell
-cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH=${MSYS2_ROOT}/ucrt64 -DBUILD_GAME_LOGIC_TEST=ON
+cmake -S . -B build-test -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$env:MSYS2_ROOT/ucrt64" -DBUILD_GAME_LOGIC_TEST=ON
 cmake --build build-test --target game_logic_test
 .\build-test\game_logic_test.exe
 ```

@@ -1259,7 +1259,7 @@ private:
             if (!found) {
                 std::cerr << "\nWARNING: VK_LAYER_KHRONOS_validation was not found.\n"
                              "         Validation is disabled for this run.\n"
-                             "         MSYS2: set VK_LAYER_PATH=%MSYS2_ROOT%\\ucrt64\\bin\n"
+                             "         MSYS2: set VK_LAYER_PATH to ucrt64/bin in your MSYS2 install\n"
                              "         Vulkan SDK: run from a Vulkan SDK environment.\n";
                 useValidationLayers_ = false;
             }

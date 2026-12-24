@@ -202,7 +202,7 @@ add_executable(vulkan_and_game
 )
 add_dependencies(vulkan_and_game shaders)
 
-target_include_directories(vulkan_and_game PRIVATE "third_party" "src")
+target_include_directories(vulkan_and_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(vulkan_and_game PRIVATE Vulkan::Vulkan glfw)
 
 if(MSVC)

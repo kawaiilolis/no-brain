@@ -241,9 +241,10 @@ C++ quyết định thay (`FSM-fallback`); `--fsm` tắt hẳn MLP để chạy 
 Hoặc bằng PowerShell:
 
 ```powershell
-$env:Path = "%MSYS2_ROOT%\ucrt64\bin;%MSYS2_ROOT%\usr\bin;" + $env:Path
-$env:VK_LAYER_PATH = "%MSYS2_ROOT%\ucrt64\bin"
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH=${MSYS2_ROOT}/ucrt64
+$msys2 = $env:MSYS2_ROOT   # đặt MSYS2_ROOT tới thư mục cài MSYS2
+$env:Path = "$msys2\ucrt64\bin;$msys2\usr\bin;" + $env:Path
+$env:VK_LAYER_PATH = "$msys2\ucrt64\bin"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_PREFIX_PATH="$msys2/ucrt64"
 cmake --build build
 .\build\vulkan_and_game.exe --frames 60
 ```
@@ -333,7 +334,7 @@ Cách đọc:
 - Trong `vulkaninfo` đầy đủ, phần `Instance Extensions` phải có `VK_KHR_surface` và
   `VK_KHR_win32_surface` (đã có, revision 25 và 6).
 - `Instance Layers` phải có `VK_LAYER_KHRONOS_validation`. Với MSYS2, layer JSON nằm ở
-  `%MSYS2_ROOT%\ucrt64\bin` nên phải đặt `VK_LAYER_PATH` trước khi chạy (xem `run.bat`).
+  thư mục `ucrt64\bin` nên phải đặt `VK_LAYER_PATH` trước khi chạy (xem `run.bat`).
 
 > Cảnh báo `VK_LAYER_ASUS_GTIII_OSD uses API version 1.3 ...` là của ASUS GPU Tweak III,
 > không ảnh hưởng chương trình.
@@ -2072,7 +2073,7 @@ ray-traced cho cả 2 nhóm.
 
 #### Probe Step 9 (bắt buộc trước khi sửa code)
 
-Chạy chương trình probe độc lập (`vk_probe_step9.cpp`,
+Chạy chương trình probe độc lập (`vk_probe_step9.cpp` trong thư mục temp,
 compile `g++ -std=c++20 -lvulkan-1`) trên RX 7600 (validation bật) xác nhận:
 
 - **Extension** cần thiết hiện diện:
@@ -2148,7 +2149,7 @@ Bước này tối ưu bottleneck TLAS build (0.495 ms → 0.006 ms), hiện đ�
 
 #### Probe Step 10 (bắt buộc trước khi sửa code)
 
-Chạy chương trình probe độc lập (`vk_probe_step10.cpp`) trên RX 7600 xác nhận:
+Chạy chương trình probe độc lập (`vk_probe_step10.cpp` trong thư mục temp) trên RX 7600 xác nhận:
 
 - **Extension** cần thiết hiện diện:
   - `VK_KHR_timeline_semaphore` (spec 1)
@@ -2819,7 +2820,7 @@ Tổng:   112 byte
 | Sync validation (`sync_ui_win`, `sync_ui_lose`) | 0 SYNC-HAZARD, 0 VALIDATION ERROR, 0 WRITE_AFTER_READ |
 | Game logic tests (`tests/game_logic_test.cpp`) | 82/82 checks passed |
 
-**Ảnh chụp màn hình** (trong `temp\step17\out`):
+**Ảnh chụp màn hình** (lưu trong thư mục temp của phiên step17):
 - `hud-t1.png` — HUD Playing: HP: 3/3 (white), TIME: 55 (white), hint (grey).
 - `win-won-1.png` — WON: YOU WIN (yellow), TIME: 0 (light red), HP: 3/3.
 - `lose-lost-1.png` — LOST: YOU LOSE (red), TIME: 56 (white), HP: 0/1 (red).
@@ -2857,8 +2858,8 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 
 | Hiện tượng | Nguyên nhân / cách xử lý |
 |---|---|
-| `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm `%MSYS2_ROOT%\ucrt64\bin` vào PATH |
-| `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH=%MSYS2_ROOT%\ucrt64\bin` |
+| `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm thư mục `ucrt64\bin` của MSYS2 vào PATH |
+| `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH` tới thư mục `ucrt64\bin` của MSYS2 |
 | `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
 | `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
 | `SPIR-V Capability DemoteToHelperInvocation was declared...` | `discard` trong fragment shader biên dịch với `--target-env=vulkan1.3` cần feature `shaderDemoteToHelperInvocation`; `particle.frag` không dùng `discard` (xuất 0 ngoài hình tròn, additive blend) |
@@ -2913,3 +2914,4 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `0f54f0b` | `step17-ui-text-clean` | Mở rộng 21 | Step 17: README docs + screenshots + validation results |
 
 
+### Mở rộng 22 — Step 18: âm thanh bằng miniaudio
