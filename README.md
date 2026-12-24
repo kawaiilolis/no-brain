@@ -2908,5 +2908,8 @@ Cột "Mục" trỏ tới số phần mở rộng tương ứng trong tài liệ
 | `98b6e1e` | `step15-reflection-decimation-clean` | Mở rộng 19 | Reflection decimation cho phản chiếu sàn (`--reflection-decimation`) |
 | `eca15fc` | `step16-gameplay-hp-bullets-clean` | Mở rộng 20 | Gameplay loop: HP, đạn, enemy chết/hồi sinh, thắng/thua |
 | `a2ec536` | `step16b-gameplay-fixed` | Mở rộng 20 | Step 16b: sửa bullet/HP/Dead/edge-trigger/blink/TLAS + test logic |
+| `afbcdf2` | — | Mở rộng 21 | Step 17: font atlas (tools/generate_font.py) + bindless slot 4 + 112-byte push constant |
+| `015be0f` | — | Mở rộng 21 | Step 17: sprite shaders (uvRect, uiFlags) + HUD text renderer (HP/TIME/YOU WIN/LOST/hint) |
+| `0f54f0b` | `step17-ui-text-clean` | Mở rộng 21 | Step 17: README docs + screenshots + validation results |
 
 
