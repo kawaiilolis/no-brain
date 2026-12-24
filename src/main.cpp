@@ -109,6 +109,7 @@
 #include <vector>
 
 #include "stb_image.h"
+#include "audio.h"
 #include "game.h"
 #include "sub_allocator.h"  // Step 13a
 
@@ -1146,6 +1147,9 @@ public:
         }
         cleanup();
     }
+
+    // Step 17: audio engine (initialised after Vulkan device is ready)
+    AudioEngine audioEngineMember_;
 
 private:
     // ---------------------------------------------------------------- window
@@ -5289,6 +5293,7 @@ private:
             if (fireCooldownTimer_ <= 0.0f) {
                 if (game::tryFireBullet(bullets_.data(), kMaxBullets, player, fireCooldown_, bulletSpeed_, bulletLife_)) {
                     fireCooldownTimer_ = fireCooldown_;
+                    audio_play(&audioEngineMember_, 0 /* fire */);
                 }
             }
         } else {
@@ -5336,18 +5341,23 @@ private:
         // bullet -> enemy collisions.
         game::updateBullets(bullets_.data(), kMaxBullets, bounds, dt);
         game::processBulletCollisions(bullets_.data(), kMaxBullets, entities_.data(), entities_.size());
+        audio_play(&audioEngineMember_, 1 /* hit_enemy */);
 
         // Step 16: Process enemy respawn
         game::updateEnemyRespawn(entities_.data(), entities_.size(), dt, respawnTime_);
+        audio_play(&audioEngineMember_, 3 /* enemy_respawn */);
 
         // Step 16: Process enemy-player damage (only Attack state enemies)
         game::processEnemyPlayerDamage(entities_[0], entities_.data(), entities_.size(), dt, invulnTime_);
+        audio_play(&audioEngineMember_, 4 /* player_hit */);
 
         // Step 16: Check win/lose conditions
         gameState_ = game::checkWinLose(entities_[0], surviveTime_, gameTime_);
         if (gameState_ == game::GameState::Won) {
+            audio_play(&audioEngineMember_, 5 /* win */);
             std::cout << "[Game] WON - Survived " << surviveTime_ << " seconds!\n";
         } else if (gameState_ == game::GameState::Lost) {
+            audio_play(&audioEngineMember_, 6 /* lose */);
             std::cout << "[Game] LOST - Player HP reached 0\n";
         }
 
@@ -7534,6 +7544,7 @@ int main(int argc, char** argv) {
     // Step 16: gameplay parameters
     int playerHp = 3;              // --player-hp
     int enemyHp = 3;               // --enemy-hp
+    bool noAudio = false;          // --no-audio
     float invulnTime = 1.0f;       // --invuln-time
     float respawnTime = 3.0f;      // --respawn-time
     float fireCooldown = 0.25f;    // --fire-cooldown
@@ -7565,6 +7576,8 @@ int main(int argc, char** argv) {
             forceLegacyParticles = true;
         } else if (argument == "--no-vsync") {
             noVsync = true;
+        } else if (argument == "--no-audio") {
+            noAudio = true;
         } else if (argument == "--tlas-rebuild") {
             tlasRebuild = true;
         } else if (argument == "--reflections") {

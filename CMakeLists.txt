@@ -197,11 +197,12 @@ add_custom_target(shaders ALL DEPENDS
 add_executable(vulkan_and_game
     src/main.cpp
     src/game.cpp
+    src/audio.cpp
     src/stb_image_impl.cpp
 )
 add_dependencies(vulkan_and_game shaders)
 
-target_include_directories(vulkan_and_game PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+target_include_directories(vulkan_and_game PRIVATE "third_party" "src")
 target_link_libraries(vulkan_and_game PRIVATE Vulkan::Vulkan glfw)
 
 if(MSVC)
