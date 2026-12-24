@@ -2767,7 +2767,69 @@ Tất cả cờ gameplay đều có trong `--help`.
 - **Commit Step 16b**: `3a91588` (bullet draw worker 1 + `--player-hp`/`--enemy-hp`), `58673a6` (`Dead` là FSM/MLP state thật, 1 timer hồi sinh), `3e37fa4` (edge-trigger, blink 8 Hz, bỏ `updateBullets` trùng, warning), `6943c4a` (TLAS không suy biến + README trung thực), `acf620d` (test logic + CMake option)
 - **Ghi chú tag**: `step16-gameplay-hp-bullets-clean` (`eca15fc`) là **bản Step 16 ban đầu** — còn các lỗi được sửa ở Step 16b (bullet loop ngoài nhánh worker → validation error/crash, `--player-hp`/`--enemy-hp` bị bỏ qua, MLP hồi sinh enemy chết, `stateTime` cộng 2 lần, chưa edge-trigger, chưa blink, `updateBullets` gọi 2 lần, TLAS suy biến với enemy `Dead`, 6 warning trong `game.cpp`). Tag **`step16b-gameplay-fixed`** là bản đã sửa đầy đủ các lỗi đó.
 
+### Mở rộng 21 — Step 17: UI text bằng bitmap font atlas
+
+Bước này thêm giao diện người dùng (HUD) hiển thị trạng thái trò chơi bằng một sprite pipeline chung và một font bitmap atlas.
+
+#### 1. Font atlas (bitmap font)
+
+- **Generator**: `tools/generate_font.py` (Pillow) tạo `textures/font_atlas.png` — lưới 16×6 ô 32×32 pixel (512×192px), chứa các ký tự ASCII 0x20..0x7F (space đến DEL). Các glyph trắng (255,255,255) trên nền trong suốt. Font dùng `consolab.ttf` (Windows) hoặc `DejaVuSansMono-Bold.ttf`/`LiberationMono-Bold.ttf` (fallback). Các glyph được vẽ với anchor “mm” (centered) để cùng baseline.
+- **Metadata**: `tools/font_atlas.json` ghi lại kích thước o, grid, advance_ratio (14/32 ≈ 0.4375), font file và kích thước 26px.
+- **Bindless slot**: `kTextureFont = kSpriteTextureCount = 4`, cũng như `kTextureCount = 5`. Sprite pipeline dùng push constant để chỉ định vị trí ô trong atlas qua `uvRect`.
+
+#### 2. Push constant 112 byte
+
+```
+Offset  Size   Trường
+0       64     mat4 model
+64      16     vec4 tint
+80      4      int32_t textureIndex
+84      4      int32_t uiFlags (bit 0 = unlit UI glyph)
+88      8      int32_t padding[2]
+96      16     vec4 uvRect (xy = uvMin, zw = uvMax; 0,0,1,1 cho sprite thường)
+Tổng:   112 byte
+```
+
+- Vertex shader: nếu `uiFlags & 1` thì `gl_Position = pc.model` (NDC trực tiếp), ngược lại là `camera.viewProj * pc.model`. Vertex `inTexCoord` được remap: `mix(uvRect.xy, uvRect.zw, inTexCoord)` → UV trong ô font.
+- Fragment shader: nếu `uiFlags & 1` trả về `texel.rgb * pc.tint.rgb, texel.a * pc.tint.a` sớm — bỏ qua lighting và ray query. Sprite thường trôi qua đường cũ.
+
+#### 3. Text renderer
+
+- Hàm `uiGlyphIndex(c)` chuyển ASCII → chỉ số ô (fallback '?').
+- Hàm `drawText()` emits một push constant + `vkCmdDrawIndexed(6,1,0,0,0)` cho mỗi ký tự không dấu cách. Các helper `drawTextLeft/Center/Right` căn chỉnh theo trục X.
+- HUD được tái tạo từ trạng thái game mỗi khung giờ không có cache phức tạp.
+
+#### 4. UI layout
+
+- **Top-left**: `HP: h/m` — đỏ khi HP ≤ 1, vàng khi HP = 2, trắng khi HP ≥ 3.
+- **Top-right**: `TIME: s` — làm tròn ceil(surviveTime - elapsed), 0 khi thắng; ánh đèn nhẹ đỏ khi ≤ 10.
+- **Centre**: Khi thắng `YOU WIN` lớn vàng, khi thua `YOU LOSE` lớn đỏ.
+- **Bottom**: `ESC: QUIT | WASD: MOVE | SPACE: FIRE` — xám nhỏ.
+- Bố cục dùng không gian thiết kế 1280×720, biến đổi thành NDC bằng `uy = 2/720`, `ux = uy * (H/W)` để giữ ô font vuông khi thay đổi kích thước cửa sổ.
+
+#### 5. Kết quả (validation & screenshots)
+
+| Test | Kết quả |
+|---|---|
+| Build từ đầu | 20/20 bước, **0 warning, 0 error** |
+| `build.bat` | 0 warning |
+| `run.bat --frames 120 --no-vsync` | 0 issue validation, 5040 glyph draws, ~492 FPS |
+| `run.bat --frames 600 --no-vsync --survive-time 5` | 0 issue, `[Game] WON - Survived 5 seconds!` |
+| `run.bat --frames 600 --no-vsync --player-hp 1 --invuln-time 0.1` | 0 issue, `[Game] LOST - Player HP reached 0` |
+| Sync validation (`sync_ui_win`, `sync_ui_lose`) | 0 SYNC-HAZARD, 0 VALIDATION ERROR, 0 WRITE_AFTER_READ |
+| Game logic tests (`tests/game_logic_test.cpp`) | 82/82 checks passed |
+
+**Ảnh chụp màn hình** (trong `temp\step17\out`):
+- `hud-t1.png` — HUD Playing: HP: 3/3 (white), TIME: 55 (white), hint (grey).
+- `win-won-1.png` — WON: YOU WIN (yellow), TIME: 0 (light red), HP: 3/3.
+- `lose-lost-1.png` — LOST: YOU LOSE (red), TIME: 56 (white), HP: 0/1 (red).
+- `hp3-hp2.png`, `hp3-hit2.png`, `hp3-hit3-b.png` — HP giảm: 2/3 (yellow) → 1/3 (red) → 0/3 + YOU LOSE.
+- `countdown-below10-a.png` — TIME: 10 (tint ≤10).
+- `resize-small.png`, `resize-large.png`, `resize-small2.png`, `resize-small3.png` — resize sạch, font tỉ lệ.
+
 ---
+
+## Ghi chú khi chuyển sang Visual Studio 2022
 
 ## Ghi chú khi chuyển sang Visual Studio 2022
 
