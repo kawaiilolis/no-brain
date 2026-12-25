@@ -107,8 +107,8 @@ Visual Studio 2022 và Vulkan SDK; project vẫn là CMake chuẩn nên mở đ�
 ```
 vulkan_and_game/
 ├── CMakeLists.txt          # link Vulkan + GLFW, compile GLSL bằng glslc (16 shader), copy shader/texture
-├── build.bat               # configure + build bằng MSYS2 (đường dẫn lấy từ %MSYS2_ROOT%, tự dò nếu chưa đặt)
-├── run.bat                 # đặt PATH + VK_LAYER_PATH từ %MSYS2_ROOT% rồi chạy
+├── build.bat               # tự tìm MSYS2 (MSYS2_ROOT, Program Files, C:\msys64, ...); không thấy thì dùng công cụ trên PATH
+├── run.bat                 # tìm MSYS2 như build.bat để có glfw3.dll + Vulkan loader, rồi chạy exe
 ├── .gitignore              # build/, out/, .vs/, *.user, *.exe, vk_probe_*
 ├── .gitattributes          # bắt buộc CRLF cho *.bat (LF làm cmd.exe không tìm được label)
 ├── shaders/
@@ -158,9 +158,15 @@ vulkan_and_game/
 
 ### Build và chạy
 
-`build.bat` và `run.bat` lấy đường dẫn toolchain từ biến môi trường `MSYS2_ROOT`; nếu chưa đặt,
-script tự dò các thư mục `C:\msys*` / `D:\msys*` có chứa `ucrt64\bin`. Chỉ cần đặt `MSYS2_ROOT`
-khi MSYS2 nằm ở chỗ khác.
+`build.bat` và `run.bat` tự tìm bộ công cụ theo thứ tự sau, nên cài MSYS2 ở đâu cũng chạy được:
+
+1. biến môi trường `MSYS2_ROOT` (nếu trỏ đúng vào một bản MSYS2 có `ucrt64\bin`);
+2. các vị trí MSYS2 thường gặp: `Program Files`, `%LOCALAPPDATA%`, `C:\msys64`, `C:\msys2`,
+   `D:\msys64`, `E:\msys64`, `C:\tools\msys64`, cùng với việc dò `C:\msys*`, `D:\msys*`, `E:\msys*`;
+3. nếu vẫn không thấy MSYS2, script dùng luôn CMake + compiler có sẵn trên PATH (Visual Studio,
+   MinGW cài riêng...);
+4. chỉ khi không có gì trong cả ba cách trên script mới dừng lại, kèm hướng dẫn cài MSYS2 và
+   danh sách package cần thiết.
 
 ```bat
 build.bat
@@ -2912,6 +2918,8 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 | Hiện tượng | Nguyên nhân / cách xử lý |
 |---|---|
 | `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm thư mục `ucrt64\bin` của MSYS2 vào PATH |
+| `cmake was not found on PATH and no MSYS2 install was detected` | Cài MSYS2 rồi chạy đúng dòng `pacman -S --needed ...` mà script in ra; nếu MSYS2 nằm ở chỗ khác thì đặt `MSYS2_ROOT` trỏ tới thư mục đó (xem phần **Build và chạy**) |
+| `ninja was not found on PATH` | Cài Ninja (`pacman -S --needed mingw-w64-ucrt-x86_64-ninja`) hoặc cấu hình CMake bằng generator khác |
 | `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH` tới thư mục `ucrt64\bin` của MSYS2 |
 | `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
 | `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
