@@ -395,8 +395,8 @@ Debug messenger created.
 - `vkEnumeratePhysicalDevices` → in tên, loại, API version, vendor/device ID, driver version.
 - Với từng device, in các queue family: số queue, flags, có hỗ trợ present không.
 - Kiểm tra extension `VK_KHR_swapchain`.
-- Chấm điểm: discrete +100, tên chứa `RX 7600` +1000, API ≥ 1.3 +10, có graphics+present
-  +100. Chọn điểm cao nhất.
+- Chấm điểm: discrete +100, API ≥ 1.3 +10, có graphics+present +100. Chọn điểm cao nhất
+  (không có thưởng riêng cho hãng/dòng card nào).
 
 Output thực tế:
 

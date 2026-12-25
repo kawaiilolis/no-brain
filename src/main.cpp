@@ -1163,7 +1163,7 @@ private:
         glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
         window_ = glfwCreateWindow(static_cast<int>(kWidth), static_cast<int>(kHeight),
-                                   "Vulkan Sprite - AMD RX 7600", nullptr, nullptr);
+                                   "Vulkan Sprite", nullptr, nullptr);
         if (window_ == nullptr) {
             throw std::runtime_error("glfwCreateWindow() failed");
         }
@@ -1358,7 +1358,7 @@ private:
         std::cout << "VkSurfaceKHR created from GLFW window.\n";
     }
 
-    // Step 3: enumerate devices, print details, choose the RX 7600.
+    // Step 3: enumerate devices, print details, pick the best usable one.
     void pickPhysicalDevice() {
         uint32_t deviceCount = 0;
         check(vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr),
@@ -1396,12 +1396,11 @@ private:
                 continue;
             }
 
+            // Preference order: discrete GPU over integrated, then the newest
+            // Vulkan API the device reports. No vendor/model specific bonus.
             int score = 100;
             if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
                 score += 100;
-            }
-            if (std::string(properties.deviceName).find("RX 7600") != std::string::npos) {
-                score += 1000;
             }
             if (properties.apiVersion >= VK_API_VERSION_1_3) {
                 score += 10;
