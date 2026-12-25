@@ -26,16 +26,18 @@ if not defined MSYS2_FOUND call :try_root "C:\tools\msys64"
 if not defined MSYS2_FOUND call :try_root "C:\tools\msys2"
 if not defined MSYS2_FOUND for /d %%D in (C:\msys* D:\msys* E:\msys*) do call :try_root "%%~D"
 
-if defined MSYS2_FOUND (
-    set "PATH=%MSYS2_FOUND%\ucrt64\bin;%MSYS2_FOUND%\usr\bin;%PATH%"
-    set "VK_LAYER_PATH=%MSYS2_FOUND%\ucrt64\bin"
-    set "PREFIX_ARG=-DCMAKE_PREFIX_PATH="%MSYS2_FOUND%/ucrt64""
-    echo Using MSYS2: %MSYS2_FOUND%
-) else (
-    set "PREFIX_ARG="
-    echo MSYS2 not found - using the CMake toolchain already on PATH.
-)
+if defined MSYS2_FOUND goto :have_msys2
+set "PREFIX_ARG="
+echo MSYS2 not found - using the CMake toolchain already on PATH.
+goto :toolchain_checked
 
+:have_msys2
+set "PATH=%MSYS2_FOUND%\ucrt64\bin;%MSYS2_FOUND%\usr\bin;%PATH%"
+set "VK_LAYER_PATH=%MSYS2_FOUND%\ucrt64\bin"
+set "PREFIX_ARG=-DCMAKE_PREFIX_PATH="%MSYS2_FOUND%/ucrt64""
+echo Using MSYS2: %MSYS2_FOUND%
+
+:toolchain_checked
 where cmake >nul 2>&1
 if errorlevel 1 goto :no_cmake
 where ninja >nul 2>&1
@@ -55,6 +57,7 @@ exit /b 0
 rem ---------------------------------------------------------------------------
 :no_cmake
 echo.
+if defined MSYS2_FOUND goto :no_cmake_with_msys2
 echo ERROR: cmake was not found on PATH and no MSYS2 install was detected.
 echo.
 echo Option A - install MSYS2 from https://www.msys2.org, open "MSYS2 UCRT64"
@@ -64,23 +67,49 @@ echo If MSYS2 is not in C:\msys64 or D:\msys64, point MSYS2_ROOT at it:
 echo   setx MSYS2_ROOT "D:\my-msys64"
 echo.
 echo Option B - use any CMake + Ninja + C++20 toolchain already on PATH
-echo   ^(Visual Studio, standalone MinGW, ...^); Vulkan and GLFW then have to be
+echo   (Visual Studio, standalone MinGW, ...); Vulkan and GLFW then have to be
 echo   discoverable by CMake. See README.md, section "Ghi chu khi chuyen sang
 echo   Visual Studio 2022".
+goto :no_cmake_end
+
+:no_cmake_with_msys2
+echo ERROR: cmake was not found, although MSYS2 was detected at %MSYS2_FOUND%.
+echo   The cmake package is missing from that MSYS2. Open "MSYS2 UCRT64" and run:
+echo     pacman -S --needed mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+:no_cmake_end
 echo.
 exit /b 1
 
 :no_ninja
 echo.
+if defined MSYS2_FOUND goto :no_ninja_with_msys2
 echo ERROR: ninja was not found on PATH.
-echo   With MSYS2:  pacman -S --needed mingw-w64-ucrt-x86_64-ninja
-echo   Or build with another generator:  cmake -S . -B build
+echo   Install Ninja, or configure with another generator:  cmake -S . -B build
+goto :no_ninja_end
+
+:no_ninja_with_msys2
+echo ERROR: ninja was not found, although MSYS2 was detected at %MSYS2_FOUND%.
+echo   Open "MSYS2 UCRT64" and run:
+echo     pacman -S --needed mingw-w64-ucrt-x86_64-ninja
+:no_ninja_end
 echo.
 exit /b 1
 
 :configure_failed
 echo.
-echo CMake configure failed - see the messages above.
+echo CMake configure failed - see the messages above. Common fixes:
+echo.
+echo   Could NOT find Vulkan
+echo       pacman -S --needed mingw-w64-ucrt-x86_64-vulkan mingw-w64-ucrt-x86_64-vulkan-headers
+echo       Building only needs the loader + headers, a GPU is required to run, not to build.
+echo       Alternatively install the Vulkan SDK from LunarG and set VULKAN_SDK.
+echo.
+echo   Could NOT find glfw3 / glfw3_DIR
+echo       pacman -S --needed mingw-w64-ucrt-x86_64-glfw
+echo.
+echo   glslc not found
+echo       pacman -S --needed mingw-w64-ucrt-x86_64-shaderc
+echo.
 exit /b 1
 
 :build_failed

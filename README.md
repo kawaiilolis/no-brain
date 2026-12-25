@@ -2919,7 +2919,11 @@ Với VS2022, chọn workload **Desktop development with C++** trong Visual Stud
 |---|---|
 | `glfw3.dll was not found` | Chạy bằng `run.bat`, hoặc thêm thư mục `ucrt64\bin` của MSYS2 vào PATH |
 | `cmake was not found on PATH and no MSYS2 install was detected` | Cài MSYS2 rồi chạy đúng dòng `pacman -S --needed ...` mà script in ra; nếu MSYS2 nằm ở chỗ khác thì đặt `MSYS2_ROOT` trỏ tới thư mục đó (xem phần **Build và chạy**) |
+| `cmake was not found, although MSYS2 was detected at ...` | MSYS2 đã có nhưng thiếu package cmake/ninja: mở "MSYS2 UCRT64" và chạy `pacman -S --needed mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja` |
 | `ninja was not found on PATH` | Cài Ninja (`pacman -S --needed mingw-w64-ucrt-x86_64-ninja`) hoặc cấu hình CMake bằng generator khác |
+| `Could NOT find Vulkan` khi chạy `build.bat` | Thiếu loader + header: `pacman -S --needed mingw-w64-ucrt-x86_64-vulkan mingw-w64-ucrt-x86_64-vulkan-headers`, hoặc cài Vulkan SDK rồi đặt `VULKAN_SDK`. **Build chỉ cần header + loader, không cần GPU** — GPU/driver chỉ cần khi *chạy* |
+| `Could NOT find glfw3` khi chạy `build.bat` | `pacman -S --needed mingw-w64-ucrt-x86_64-glfw` |
+| `glslc not found` khi chạy `build.bat` | `pacman -S --needed mingw-w64-ucrt-x86_64-shaderc` |
 | `VK_LAYER_KHRONOS_validation was not found` | Đặt `VK_LAYER_PATH` tới thư mục `ucrt64\bin` của MSYS2 |
 | `Asset not found: shaders/...` hoặc `textures/...` | Build lại để CMake copy `shaders/` + `textures/` cạnh exe |
 | `vkCreateInstance failed (-9)` | Thiếu runtime Vulkan / driver; chạy lại `vulkaninfo --summary` |
